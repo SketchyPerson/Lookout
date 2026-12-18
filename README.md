@@ -13,7 +13,7 @@ both authenticate with XOAUTH2.
 Lookout includes an optional dark mode (Settings menu → "Dark mode"),
 including the native dark title bar on Windows 10/11.
 
-This copy adds seven improvements:
+This version adds seven improvements:
 
 - **Search** — a search box in the inbox toolbar queries the current
   folder over IMAP: `from:x`, `to:x`, `subject:x`, `before:2026-01-01`
