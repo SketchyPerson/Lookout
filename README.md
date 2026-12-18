@@ -1,9 +1,8 @@
 # Lookout
 
-A small desktop Gmail client, rebuilt with PyQt5 from the original tkinter
-version. Mail logic (IMAP/SMTP) still uses the Python standard library.
+A small desktop Gmail client, rebuilt with PyQt5. Mail logic (IMAP/SMTP) uses the Python standard library.
 
-Lookout adds **Google OAuth 2.0 sign-in** as an alternative to app
+Lookout adds Google OAuth 2.0 sign-in as an alternative to app
 passwords: pick "Google sign-in (OAuth)" in Account settings, and the app
 signs you in through your browser (authorization code + PKCE, no client
 secret). Tokens are encrypted at rest in their own file,
@@ -65,7 +64,7 @@ python lookout_client.py
 
 First run asks how you want to sign in:
 
-**Google sign-in (OAuth)** — one-time setup, free (~5 minutes):
+**Google sign-in (OAuth)** — one-time setup (~5 minutes):
 
 1. Open [Google Cloud Console → Credentials](https://console.cloud.google.com/apis/credentials)
    and create a project (or pick an existing one).
@@ -114,7 +113,7 @@ You can switch between the two modes at any time in Account settings.
   Newer/Older buttons) + message viewer (Reply/Forward buttons, bold
   unread rows, right-click flag menu). The main window's Settings menu
   has a "Number pages from newest" toggle: when checked, page labels read
-  "Messages 1–50 of 15858" (page-relative, newest first); when unchecked
+  "Messages 1–50" (page-relative, newest first); when unchecked
   they show absolute mailbox positions.
 - `lookout/oauth.py` — Google OAuth 2.0: PKCE loopback browser flow,
   encrypted token store (`~/.lookout/oauth.enc`), transparent refresh,
