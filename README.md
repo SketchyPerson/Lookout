@@ -115,6 +115,9 @@ You can switch providers and sign-in modes at any time in Account settings.
   user preferences persist in `~/.lookout/config.json`
 - Credentials (address + app password, keyed per provider) are encrypted at
   rest in their own file, `~/.lookout/credentials.enc` — Windows DPAPI on Windows
+  (bound to your user account), Fernet with a local key file elsewhere.
+  Older plain-text copies in `config.json` are migrated and removed
+  automatically on first read.
 - `lookout/cache.py` — local cache of the newest page per folder; the listing
   appears instantly on launch from cache, then refreshes in the background
 - Folder browsing: a dropdown next to Refresh lists the account's IMAP
