@@ -35,14 +35,14 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from .config import (
-    AUTH_MODE_SETTING,
     CONFIG_DIR,
     OAUTH_CLIENT_ID_SETTING,
     OAUTH_CLIENT_SECRET_SETTING,
     _decrypt_text,
     _encrypt_text,
+    active_account,
+    add_account,
     get_setting,
-    load_credentials,
     load_json,
     save_json,
     set_setting,
@@ -67,12 +67,18 @@ class OAuthError(Exception):
 # ------------------------------------------------------------ auth mode ---
 
 def auth_mode():
-    """``"oauth"`` when signed in with Google, else ``"password"``."""
-    return "oauth" if get_setting(AUTH_MODE_SETTING, "password") == "oauth" else "password"
+    """``"oauth"`` when the active account uses Google sign-in."""
+    acct = active_account()
+    return acct.auth if acct is not None else "password"
 
 
 def set_auth_mode(mode):
-    set_setting(AUTH_MODE_SETTING, "oauth" if mode == "oauth" else "password")
+    """Switch the active account between OAuth and app-password auth."""
+    acct = active_account()
+    if acct is None:
+        return
+    acct.auth = "oauth" if mode == "oauth" else "password"
+    add_account(acct, password=None, make_active=True)
 
 
 def client_id():
@@ -101,51 +107,87 @@ def set_client_secret(value):
 
 
 def have_account():
-    """True when the user can actually log in (app password or OAuth)."""
-    address, password = load_credentials()
-    if not address:
-        return False
-    return bool(password) or auth_mode() == "oauth"
+    """True when the active account can log in (app password or OAuth)."""
+    acct = active_account()
+    return acct is not None and acct.can_connect()
 
 
-def signed_in_address():
-    """The address stored in the OAuth token file ("" when signed out)."""
-    tokens = load_tokens()
+def signed_in_address(address=None):
+    """The address of the OAuth token for ``address`` (default: active
+    account), or "" when there is no stored token."""
+    tokens = load_tokens(address)
     return tokens.get("address", "") if tokens else ""
 
 
 # ---------------------------------------------------------- token store ---
 
 def save_tokens(address, access_token, refresh_token, expires_in, scope=""):
-    """Persist OAuth tokens encrypted in their own file."""
-    save_json(OAUTH_TOKENS_PATH, {
+    """Persist one address's OAuth tokens, encrypted, in their own file.
+
+    Tokens are keyed by (lowercased) address in the ``accounts`` mapping, so
+    several Google accounts can stay signed in at once.
+    """
+    data = load_json(OAUTH_TOKENS_PATH, {})
+    accounts = data.get("accounts") if isinstance(data, dict) else None
+    if not isinstance(accounts, dict):
+        accounts = {}
+    accounts[(address or "").strip().lower()] = {
         "address": _encrypt_text(address or ""),
         "access_token": _encrypt_text(access_token or ""),
         "refresh_token": _encrypt_text(refresh_token or ""),
         "expires_at": time.time() + max(int(expires_in or 3600) - 120, 60),
         "scope": scope or "",
-    })
+    }
+    data["accounts"] = accounts
+    save_json(OAUTH_TOKENS_PATH, data)
 
 
-def load_tokens():
-    """Decrypted token dict, or None when absent/undecryptable."""
+def load_tokens(address=None):
+    """Decrypted token dict for ``address``, or None when unavailable.
+
+    ``address=None`` returns the first stored token (used when the caller
+    only needs to know *whether* any Google sign-in exists).  The legacy
+    single-account flat format is still readable; the next save rewrites the
+    file in the keyed format.
+    """
     data = load_json(OAUTH_TOKENS_PATH, None)
     if not data:
         return None
-    access_token = _decrypt_text(data.get("access_token", ""))
+    entry = None
+    accounts = data.get("accounts") if isinstance(data, dict) else None
+    if isinstance(accounts, dict) and accounts:
+        if address:
+            entry = accounts.get((address or "").strip().lower())
+        else:
+            entry = next(iter(accounts.values()))
+    elif isinstance(data, dict):
+        entry = data  # legacy flat format: one token for one address
+    if not entry:
+        return None
+    access_token = _decrypt_text(entry.get("access_token", ""))
     if not access_token:
         return None
     return {
-        "address": _decrypt_text(data.get("address", "")),
+        "address": _decrypt_text(entry.get("address", "")),
         "access_token": access_token,
-        "refresh_token": _decrypt_text(data.get("refresh_token", "")),
-        "expires_at": float(data.get("expires_at", 0) or 0),
-        "scope": data.get("scope", ""),
+        "refresh_token": _decrypt_text(entry.get("refresh_token", "")),
+        "expires_at": float(entry.get("expires_at", 0) or 0),
+        "scope": entry.get("scope", ""),
     }
 
 
 def sign_out():
-    """Drop stored OAuth tokens and switch back to app-password mode."""
+    """Drop the active account's OAuth tokens, back to app-password mode."""
+    acct = active_account()
+    addr = (acct.address if acct is not None else "").strip().lower()
+    data = load_json(OAUTH_TOKENS_PATH, {})
+    accounts = data.get("accounts") if isinstance(data, dict) else None
+    if isinstance(accounts, dict):
+        accounts.pop(addr, None)
+        if accounts:
+            save_json(OAUTH_TOKENS_PATH, data)
+            set_auth_mode("password")
+            return
     try:
         os.remove(OAUTH_TOKENS_PATH)
     except OSError:
@@ -177,9 +219,10 @@ def _token_request(params):
         raise OAuthError("Cannot reach Google's token endpoint: %s" % exc.reason)
 
 
-def get_access_token():
-    """Return a valid access token, refreshing it when near expiry."""
-    tokens = load_tokens()
+def get_access_token(address=None):
+    """Return a valid access token for ``address``, refreshing it when near
+    expiry (default: the active account's address)."""
+    tokens = load_tokens(address)
     if not tokens:
         raise OAuthError(
             "Not signed in with Google OAuth yet.\n"
@@ -240,20 +283,28 @@ def _auth_provider(address, access_token):
     return lambda *_args: payload
 
 
-def login_imap(imap, address, password):
-    """Authenticate an IMAP connection using the active sign-in method."""
-    if auth_mode() == "oauth":
-        token = get_access_token()
+def login_imap(imap, address, password, auth=None):
+    """Authenticate an IMAP connection for ``address``.
+
+    ``auth`` selects the sign-in method (``"oauth"`` or ``"password"``);
+    when None the active account's mode is used.
+    """
+    if (auth if auth is not None else auth_mode()) == "oauth":
+        token = get_access_token(address)
         address = address or signed_in_address()
         imap.authenticate("XOAUTH2", _auth_provider(address, token))
     else:
         imap.login(address, password)
 
 
-def login_smtp(smtp, address, password):
-    """Authenticate an SMTP connection using the active sign-in method."""
-    if auth_mode() == "oauth":
-        token = get_access_token()
+def login_smtp(smtp, address, password, auth=None):
+    """Authenticate an SMTP connection for ``address``.
+
+    ``auth`` selects the sign-in method (``"oauth"`` or ``"password"``);
+    when None the active account's mode is used.
+    """
+    if (auth if auth is not None else auth_mode()) == "oauth":
+        token = get_access_token(address)
         address = address or signed_in_address()
         smtp.authenticate("XOAUTH2", _auth_provider(address, token))
     else:
@@ -400,5 +451,4 @@ def authorize(client_id_value, client_secret_value="", timeout=300):
     save_tokens(address, access_token, tokens.get("refresh_token", ""),
                 tokens.get("expires_in", 3600), tokens.get("scope", ""))
     set_client_id(cid)
-    set_auth_mode("oauth")
     return address

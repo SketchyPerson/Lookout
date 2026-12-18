@@ -34,13 +34,13 @@ from PyQt5.QtWidgets import (
 )
 
 from .cache import load_listing, save_listing
-from .config import (decode_mime_words, get_setting, imap_endpoint,
-                     load_credentials, trash_retention_note)
+from .config import (active_account, decode_mime_words, get_setting,
+                     trash_retention_note)
 from . import net
 from .net import is_network_error, with_retries
 from .search import build_criteria
 from .compose import ComposeDialog
-from .oauth import have_account, login_imap
+from .oauth import login_imap
 from .worker import run_async
 
 def _imap_quote(name):
@@ -48,10 +48,21 @@ def _imap_quote(name):
     return '"%s"' % name.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _imap():
-    """A fresh IMAP4_SSL connection to the current provider's server."""
-    host, port = imap_endpoint()
+def _imap(acct):
+    """A fresh IMAP4_SSL connection to ``acct``'s server."""
+    host, port = acct.imap_endpoint()
     return imaplib.IMAP4_SSL(host, port)
+
+
+def _login(acct):
+    """Log into a fresh IMAP connection as ``acct`` (helper for workers).
+
+    Returns the open connection; callers use it as a context manager.
+    """
+    imap = _imap(acct)
+    address, password = acct.credentials()
+    login_imap(imap, address, password, acct.auth)
+    return imap
 
 
 # ------------------------------------------------------- reply / forward ---
@@ -180,6 +191,9 @@ class MessageViewer(QDialog):
         # The main-window object (for status messages); InboxWindow is the
         # usual parent and carries it.
         self._app = getattr(parent, "app", None)
+        # Replies/forwards go out as the account this viewer was opened
+        # from (InboxWindow pins it); None falls back to the active one.
+        self._acct = getattr(parent, "_acct", None)
         # Optional callback (provided by InboxWindow) that deletes the
         # message being viewed on the server.  When None, no Delete button
         # is shown (e.g. messages opened without a known server id).
@@ -228,7 +242,8 @@ class MessageViewer(QDialog):
     def _compose(self, title, to="", subject="", body=""):
         """Open a pre-filled compose window on the GUI thread."""
         ComposeDialog(self._app, self, initial_to=to,
-                      initial_subject=subject, initial_body=body, title=title)
+                      initial_subject=subject, initial_body=body, title=title,
+                      acct=self._acct)
 
     def _reply(self):
         to, subject, body = reply_fields(self._message)
@@ -391,7 +406,11 @@ class InboxWindow(QDialog):
     def __init__(self, app):
         super().__init__(app)
         self.app = app
-        self.setWindowTitle("Inbox")
+        # The account this window shows, pinned at open time: switching the
+        # active account elsewhere in the app never repoints an open window.
+        self._acct = active_account()
+        self.setWindowTitle("Inbox — %s" % self._acct.address
+                          if self._acct else "Inbox")
         self.resize(760, 460)
         self._thread = None
         self._page = 0      # 0 = newest page
@@ -470,10 +489,7 @@ class InboxWindow(QDialog):
         self._load_folders()
 
     def refresh(self):
-        address, password = load_credentials()
-        if not have_account():
-            QMessageBox.information(self, "Inbox",
-                                    "Set up your account first (Settings).")
+        if not self._account_ready():
             return
         self._set_page_buttons_enabled(False)
         searching = self._criteria is not None
@@ -482,8 +498,16 @@ class InboxWindow(QDialog):
                            "Connecting to %s\u2026" % self._folder)
         self._thread = run_async(with_retries(self._fetch), self._populate,
                                  self._fetch_failed,
-                                 address, password, self._page, self._folder,
+                                 self._acct, self._page, self._folder,
                                  self._criteria)
+
+    def _account_ready(self):
+        """True when this window's account can connect; prompts otherwise."""
+        if self._acct is not None and self._acct.can_connect():
+            return True
+        QMessageBox.information(self, "Inbox",
+                                "Set up your account first (Settings).")
+        return False
 
     # ---------------------------------------------------------- folders ---
 
@@ -514,18 +538,16 @@ class InboxWindow(QDialog):
         self.refresh()
 
     def _load_folders(self):
-        address, password = load_credentials()
-        if not have_account():
+        if self._acct is None or not self._acct.can_connect():
             return
         run_async(with_retries(self._list_folders), self._folders_loaded,
-                  self._folders_failed, address, password)
+                  self._folders_failed, self._acct)
 
     @staticmethod
-    def _list_folders(address, password):
+    def _list_folders(acct):
         """Return the account's folders, INBOX first, then alphabetical."""
         folders = []
-        with _imap() as imap:
-            login_imap(imap, address, password)
+        with _login(acct) as imap:
             _, data = imap.list()
             for line in data or []:
                 if not line:
@@ -582,10 +604,7 @@ class InboxWindow(QDialog):
         menu.exec_(self._folder_combo.mapToGlobal(pos))
 
     def _create_folder_prompt(self):
-        address, password = load_credentials()
-        if not have_account():
-            QMessageBox.information(self, "Inbox",
-                                    "Set up your account first (Settings).")
+        if not self._account_ready():
             return
         name, ok = QInputDialog.getText(self, "New folder", "Folder name:")
         name = name.strip()
@@ -594,17 +613,13 @@ class InboxWindow(QDialog):
         self._folder_op_context = "create folder %r" % name
         self.app.set_status("Creating folder\u2026")
         self._thread = run_async(self._create_folder, self._folder_op_done,
-                                 self._folder_op_failed, address, password,
-                                 name)
+                                 self._folder_op_failed, self._acct, name)
 
     def _delete_folder_prompt(self):
         name = self._folder or "INBOX"
         if name.upper() == "INBOX":
             return
-        address, password = load_credentials()
-        if not have_account():
-            QMessageBox.information(self, "Inbox",
-                                    "Set up your account first (Settings).")
+        if not self._account_ready():
             return
         answer = QMessageBox.question(
             self, "Confirm",
@@ -616,26 +631,23 @@ class InboxWindow(QDialog):
         self._deleted_folder = name
         self.app.set_status("Deleting folder\u2026")
         self._thread = run_async(self._delete_folder, self._folder_deleted,
-                                 self._folder_op_failed, address, password,
-                                 name)
+                                 self._folder_op_failed, self._acct, name)
 
     @staticmethod
-    def _create_folder(address, password, name):
+    def _create_folder(acct, name):
         """Create a new folder/label on the server."""
-        with _imap() as imap:
-            login_imap(imap, address, password)
+        with _login(acct) as imap:
             imap.create(_imap_quote(name))
 
     @staticmethod
-    def _delete_folder(address, password, name):
+    def _delete_folder(acct, name):
         """Delete a folder, refusing to delete one that still holds mail.
 
         The emptiness check happens server-side (SELECT + SEARCH ALL) so
         the result reflects the mailbox at delete time, not when the menu
         was opened.
         """
-        with _imap() as imap:
-            login_imap(imap, address, password)
+        with _login(acct) as imap:
             typ, _data = imap.select(_imap_quote(name), readonly=True)
             if typ != "OK":
                 raise RuntimeError("Folder %r could not be opened" % name)
@@ -676,7 +688,7 @@ class InboxWindow(QDialog):
         self._next_btn.setEnabled(enabled and self._page < page_count - 1)
 
     @classmethod
-    def _fetch(cls, address, password, page=0, folder="INBOX", criteria=None):
+    def _fetch(cls, acct, page=0, folder="INBOX", criteria=None):
         """Fetch headers for one page of a folder (newest first).
 
         With ``criteria`` (an IMAP SEARCH criteria string from
@@ -688,8 +700,7 @@ class InboxWindow(QDialog):
         rows = []
         ids = []
         total = 0
-        with _imap() as imap:
-            login_imap(imap, address, password)
+        with _login(acct) as imap:
             imap.select(_imap_quote(folder))
             _, data = imap.search(None, criteria or "ALL")
             matched = data[0].split()
@@ -760,13 +771,13 @@ class InboxWindow(QDialog):
         if self._page == 0 and self._criteria is None:
             # Persist the newest page so the next launch shows it instantly.
             # Search results are deliberately not cached.
-            address, _password = load_credentials()
+            address = self._acct.address if self._acct else ""
             save_listing(address, self._folder, total, rows)
 
     def _show_cached(self):
         """Populate the listing from the local cache, if available, so the
         newest messages appear without waiting for IMAP."""
-        address, _password = load_credentials()
+        address = self._acct.address if self._acct else ""
         cached = load_listing(address, self._folder) if address else None
         if not cached:
             return
@@ -811,17 +822,15 @@ class InboxWindow(QDialog):
         if item is None:
             return
         server_id = item.data(0, Qt.UserRole)
-        address, password = load_credentials()
         self._opened_id = server_id
         self.app.set_status("Opening message\u2026")
         self._thread = run_async(self._open_fetch, self._open_done,
-                                 self._open_failed, address, password,
+                                 self._open_failed, self._acct,
                                  server_id, self._folder)
 
     @staticmethod
-    def _open_fetch(address, password, server_id, folder="INBOX"):
-        with _imap() as imap:
-            login_imap(imap, address, password)
+    def _open_fetch(acct, server_id, folder="INBOX"):
+        with _login(acct) as imap:
             imap.select(_imap_quote(folder))
             _, msg_data = imap.fetch(server_id, "(BODY.PEEK[])")
             raw = next((part[1] for part in msg_data if part[0] is not None), b"")
@@ -917,10 +926,7 @@ class InboxWindow(QDialog):
         items = self.tree.selectedItems()
         if not items:
             return
-        address, password = load_credentials()
-        if not have_account():
-            QMessageBox.information(self, "Inbox",
-                                    "Set up your account first (Settings).")
+        if not self._account_ready():
             return
         ids = [item.data(0, Qt.UserRole) for item in items
                if item.data(0, Qt.UserRole)]
@@ -933,11 +939,11 @@ class InboxWindow(QDialog):
             return
         self.app.set_status("Moving\u2026")
         self._thread = run_async(self._move_messages, self._moved,
-                                 self._move_failed, address, password,
+                                 self._move_failed, self._acct,
                                  ids, self._folder or "INBOX", target)
 
     @staticmethod
-    def _move_messages(address, password, ids, folder, target):
+    def _move_messages(acct, ids, folder, target):
         """Copy messages from ``folder`` to ``target``, then delete them.
 
         Copy-then-delete is used instead of a bare MOVE so Gmail's
@@ -945,8 +951,7 @@ class InboxWindow(QDialog):
         target is Trash.
         """
         id_set = ",".join(ids)
-        with _imap() as imap:
-            login_imap(imap, address, password)
+        with _login(acct) as imap:
             imap.select(_imap_quote(folder))
             imap.copy(id_set, _imap_quote(target))
             imap.store(id_set, "+FLAGS", "\\Deleted")
@@ -967,21 +972,17 @@ class InboxWindow(QDialog):
                if item.data(0, Qt.UserRole)]
         if not ids:
             return
-        address, password = load_credentials()
-        if not have_account():
-            QMessageBox.information(self, "Inbox",
-                                    "Set up your account first (Settings).")
+        if not self._account_ready():
             return
         self.app.set_status("Updating flags\u2026")
         self._thread = run_async(self._store_seen, self._seen_done,
-                                 self._seen_failed, address, password,
+                                 self._seen_failed, self._acct,
                                  ids, self._folder, seen)
 
     @staticmethod
-    def _store_seen(address, password, ids, folder, seen):
+    def _store_seen(acct, ids, folder, seen):
         id_set = ",".join(ids)
-        with _imap() as imap:
-            login_imap(imap, address, password)
+        with _login(acct) as imap:
             imap.select(_imap_quote(folder))
             imap.store(id_set, "+FLAGS" if seen else "-FLAGS", "\\Seen")
 
@@ -1008,17 +1009,14 @@ class InboxWindow(QDialog):
         items = self.tree.selectedItems()
         if not items:
             return
-        address, password = load_credentials()
-        if not have_account():
-            QMessageBox.information(self, "Inbox",
-                                    "Set up your account first (Settings).")
+        if not self._account_ready():
             return
         ids = [item.data(0, Qt.UserRole) for item in items]
         folder = self._folder or "INBOX"
         upper = folder.upper()
         if upper == "INBOX":
             question = ("Move %d message(s) to Trash?\n%s"
-                        % (len(ids), trash_retention_note()))
+                        % (len(ids), trash_retention_note(self._acct)))
         elif "TRASH" in upper:
             question = "Permanently delete %d message(s)?" % len(ids)
         else:
@@ -1032,7 +1030,7 @@ class InboxWindow(QDialog):
         self.app.set_status("Deleting\u2026")
         self._trash_btn.setEnabled(False)
         self._thread = run_async(self._trash, self._trashed, self._trash_failed,
-                                 address, password, ids, folder)
+                                 self._acct, ids, folder)
 
     def _delete_viewed(self):
         """Delete the message currently shown in the Message viewer.
@@ -1046,17 +1044,14 @@ class InboxWindow(QDialog):
         self._viewing_id = None
         if not server_id:
             return
-        address, password = load_credentials()
-        if not have_account():
-            QMessageBox.information(self, "Inbox",
-                                    "Set up your account first (Settings).")
+        if not self._account_ready():
             return
         folder = self._folder or "INBOX"
         if "TRASH" in folder.upper():
             question = "Permanently delete this message?"
         else:
             question = "Move this message to Trash?\n"
-            question += trash_retention_note()
+            question += trash_retention_note(self._acct)
         answer = QMessageBox.question(
             self, "Confirm", question,
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
@@ -1064,7 +1059,7 @@ class InboxWindow(QDialog):
             return
         self.app.set_status("Deleting\u2026")
         self._thread = run_async(self._trash, self._trashed, self._trash_failed,
-                                 address, password, [server_id], folder)
+                                 self._acct, [server_id], folder)
 
     @staticmethod
     def _find_trash_folder(imap):
@@ -1084,7 +1079,7 @@ class InboxWindow(QDialog):
         return None
 
     @staticmethod
-    def _trash(address, password, ids, folder="INBOX"):
+    def _trash(acct, ids, folder="INBOX"):
         """Move messages to Trash (or delete forever from Trash).
 
         Gmail's server-side setting "When I mark a message in IMAP as
@@ -1094,8 +1089,7 @@ class InboxWindow(QDialog):
         (kept 30 days) no matter how that setting is configured.
         """
         id_set = ",".join(ids)
-        with _imap() as imap:
-            login_imap(imap, address, password)
+        with _login(acct) as imap:
             imap.select(_imap_quote(folder))
             if "TRASH" not in folder.upper():
                 trash = InboxWindow._find_trash_folder(imap)

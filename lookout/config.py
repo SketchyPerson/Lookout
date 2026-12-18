@@ -2,8 +2,15 @@
 """Settings, persistence and shared helpers for Lookout.
 
 Everything that stores or interprets user data lives here: config files,
-credentials, the address book, plus the small text helpers that the inbox
-and compose modules share.
+accounts and credentials, the address book, plus the small text helpers
+that the inbox and compose modules share.
+
+Accounts are first-class: the user may keep any number of mail accounts
+(several per provider), listed in ``~/.lookout/accounts.json`` with the
+active one marked.  Passwords stay encrypted in ``credentials.enc``,
+keyed by account id.  First launch (or first run after upgrading from a
+single-account version) migrates the old single-account state into the
+new store automatically.
 """
 
 import base64
@@ -36,6 +43,7 @@ from PyQt5.QtWidgets import (
 APP_NAME = "Lookout"
 CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".lookout")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+ACCOUNTS_PATH = os.path.join(CONFIG_DIR, "accounts.json")
 ADDRESSES_PATH = os.path.join(CONFIG_DIR, "addresses.json")
 # Credentials live in their own file and are encrypted at rest:
 # Windows DPAPI on Windows, Fernet (with a local key file) elsewhere.
@@ -105,16 +113,6 @@ CUSTOM_SMTP_HOST_SETTING = "custom_smtp_host"
 CUSTOM_SMTP_PORT_SETTING = "custom_smtp_port"
 
 
-def current_provider():
-    """The provider id of the configured account (default: ``gmail``)."""
-    pid = get_setting(PROVIDER_SETTING, "gmail")
-    return pid if pid in PROVIDERS else "gmail"
-
-
-def set_current_provider(pid):
-    set_setting(PROVIDER_SETTING, pid if pid in PROVIDERS else "gmail")
-
-
 def _as_port(value, default):
     try:
         port = int(str(value).strip())
@@ -123,50 +121,359 @@ def _as_port(value, default):
         return default
 
 
-def provider_info(pid=None):
-    """Provider settings for ``pid`` (default: current), hosts resolved.
-
-    For ``custom`` the hosts/ports come from user settings; every other
-    provider uses the fixed values in :data:`PROVIDERS`.
-    """
-    pid = pid or current_provider()
-    info = dict(PROVIDERS.get(pid) or PROVIDERS["gmail"])
-    if pid == "custom":
-        info["imap_host"] = (get_setting(CUSTOM_IMAP_HOST_SETTING, "") or "").strip()
-        info["imap_port"] = _as_port(get_setting(CUSTOM_IMAP_PORT_SETTING, 993), 993)
-        info["smtp_host"] = (get_setting(CUSTOM_SMTP_HOST_SETTING, "") or "").strip()
-        info["smtp_port"] = _as_port(get_setting(CUSTOM_SMTP_PORT_SETTING, 587), 587)
-    return info
-
-
-def imap_endpoint():
-    """(host, port) of the current provider's IMAP-over-SSL server."""
-    info = provider_info()
-    return info["imap_host"], info["imap_port"]
-
-
-def smtp_endpoint():
-    """(host, port) of the current provider's SMTP submission server."""
-    info = provider_info()
-    return info["smtp_host"], info["smtp_port"]
-
-
-def app_password_url(pid=None):
-    """Where to create an app password for ``pid`` ("" when N/A)."""
-    return provider_info(pid).get("app_password_url") or ""
-
-
-def trash_retention_note():
-    """Provider-aware footnote for the delete-confirmation dialogs."""
-    if current_provider() == "gmail":
-        return "(Gmail keeps trashed mail for 30 days.)"
-    return "(Trash folders usually keep deleted mail for a while.)"
-
-
 # Settings keys shared with lookout.oauth (kept here so config never imports it).
 AUTH_MODE_SETTING = "auth_mode"
 OAUTH_CLIENT_ID_SETTING = "oauth_client_id"
 OAUTH_CLIENT_SECRET_SETTING = "oauth_client_secret"
+
+
+# ---------------------------------------------------------------- accounts ---
+
+class Account(object):
+    """One configured mail account.
+
+    ``id`` is a stable, readable key (``"provider:address"``) used to look
+    up the encrypted password in credentials.enc.  ``auth`` is
+    ``"password"`` or ``"oauth"`` (Google sign-in).  Custom-provider
+    accounts carry their own IMAP/SMTP hosts and ports.
+    """
+
+    def __init__(self, acct_id, provider, address="", auth="password",
+                 imap_host="", imap_port=993, smtp_host="", smtp_port=587):
+        self.id = acct_id
+        self.provider = provider if provider in PROVIDERS else "gmail"
+        self.address = (address or "").strip()
+        self.auth = "oauth" if auth == "oauth" else "password"
+        self.imap_host = (imap_host or "").strip()
+        self.imap_port = _as_port(imap_port, 993)
+        self.smtp_host = (smtp_host or "").strip()
+        self.smtp_port = _as_port(smtp_port, 587)
+
+    def provider_info(self):
+        """Provider settings for this account, hosts resolved.
+
+        For ``custom`` the hosts/ports come from the account record;
+        every other provider uses the fixed values in :data:`PROVIDERS`.
+        """
+        info = dict(PROVIDERS.get(self.provider) or PROVIDERS["gmail"])
+        if self.provider == "custom":
+            info["imap_host"] = self.imap_host
+            info["imap_port"] = self.imap_port
+            info["smtp_host"] = self.smtp_host
+            info["smtp_port"] = self.smtp_port
+        return info
+
+    def imap_endpoint(self):
+        """(host, port) of this account's IMAP-over-SSL server."""
+        info = self.provider_info()
+        return info["imap_host"], info["imap_port"]
+
+    def smtp_endpoint(self):
+        """(host, port) of this account's SMTP submission server."""
+        info = self.provider_info()
+        return info["smtp_host"], info["smtp_port"]
+
+    def app_password_url(self):
+        """Where to create an app password for this account ("" when N/A)."""
+        return self.provider_info().get("app_password_url") or ""
+
+    def trash_retention_note(self):
+        """Provider-aware footnote for delete-confirmation dialogs."""
+        if self.provider == "gmail":
+            return "(Gmail keeps trashed mail for 30 days.)"
+        return "(Trash folders usually keep deleted mail for a while.)"
+
+    def can_connect(self):
+        """True when the stored credentials look complete enough to try."""
+        if not self.address:
+            return False
+        if self.auth == "oauth":
+            return True
+        return bool(self.password())
+
+    def password(self):
+        """The decrypted stored password ("" when none / not decryptable)."""
+        if self.id in _PW_CACHE:
+            return _PW_CACHE[self.id]
+        entry = load_json(CREDENTIALS_PATH, {}).get("accounts", {})
+        entry = entry.get(self.id) or {}
+        password = _decrypt_text(entry.get("password", ""))
+        _PW_CACHE[self.id] = password
+        return password
+
+    def credentials(self):
+        """(address, password) for signing in; password is "" for OAuth."""
+        if self.auth == "oauth":
+            return self.address, ""
+        return self.address, self.password()
+
+    def __repr__(self):
+        return "<Account %s>" % self.id
+
+
+_ACCOUNTS = None   # cached list[Account]; None = not loaded yet
+_ACTIVE_ID = None  # cached active account id
+_PW_CACHE = {}     # account id -> decrypted password (avoids repeated DPAPI)
+
+
+def _account_from_record(record):
+    return Account(
+        record.get("id") or "",
+        record.get("provider") or "gmail",
+        record.get("address", ""),
+        record.get("auth", "password"),
+        record.get("imap_host", ""),
+        record.get("imap_port", 993),
+        record.get("smtp_host", ""),
+        record.get("smtp_port", 587),
+    )
+
+
+def _record_from_account(acct):
+    record = {
+        "id": acct.id,
+        "provider": acct.provider,
+        "address": acct.address,
+        "auth": acct.auth,
+    }
+    if acct.provider == "custom":
+        record["imap_host"] = acct.imap_host
+        record["imap_port"] = acct.imap_port
+        record["smtp_host"] = acct.smtp_host
+        record["smtp_port"] = acct.smtp_port
+    return record
+
+
+def _migrate_single_account():
+    """Build the account store from pre-multi-account Lookout state.
+
+    Reads whatever older versions left behind (``config.json`` provider /
+    auth-mode / custom-host settings, the provider-keyed or flat
+    ``credentials.enc``) and writes ``accounts.json``.  Returns the list
+    of migrated accounts (possibly empty on a true first run).
+    """
+    cfg = load_json(CONFIG_PATH, {})
+    creds = load_json(CREDENTIALS_PATH, None)
+    accounts = []
+    if isinstance(creds, dict):
+        legacy = creds.get("accounts")
+        if isinstance(legacy, dict):
+            for pid, entry in legacy.items():
+                if pid not in PROVIDERS or not isinstance(entry, dict):
+                    continue
+                address = _decrypt_text(entry.get("address", ""))
+                password = _decrypt_text(entry.get("password", ""))
+                if not address and not password:
+                    continue
+                accounts.append((pid, address, password))
+        elif (creds.get("address") or creds.get("password")):
+            # Legacy flat format from older Lookout versions: it was Gmail.
+            accounts.append(("gmail",
+                            _decrypt_text(creds.get("address", "")),
+                            _decrypt_text(creds.get("password", ""))))
+    if not accounts and (cfg.get("address") or cfg.get("password")):
+        # Even older: plain text in config.json.
+        accounts.append(("gmail", cfg.get("address", ""),
+                        cfg.get("password", "")))
+
+    migrated = []
+    oauth_mode = cfg.get(AUTH_MODE_SETTING, "password") == "oauth"
+    for pid, address, password in accounts:
+        acct = Account("%s:%s" % (pid, (address or "").lower()), pid,
+                      address=address,
+                      auth="oauth" if (pid == "gmail" and oauth_mode)
+                      else "password")
+        if pid == "custom":
+            acct.imap_host = (cfg.get(CUSTOM_IMAP_HOST_SETTING, "") or "").strip()
+            acct.imap_port = _as_port(cfg.get(CUSTOM_IMAP_PORT_SETTING), 993)
+            acct.smtp_host = (cfg.get(CUSTOM_SMTP_HOST_SETTING, "") or "").strip()
+            acct.smtp_port = _as_port(cfg.get(CUSTOM_SMTP_PORT_SETTING), 587)
+        migrated.append((acct, password))
+
+    # Pick the active account: the one the old settings pointed at.
+    legacy_pid = cfg.get(PROVIDER_SETTING)
+    active = None
+    for acct, _password in migrated:
+        if acct.provider == legacy_pid:
+            active = acct
+            break
+    if active is None and migrated:
+        active = migrated[0][0]
+
+    # Persist: accounts.json plus credentials.enc re-keyed by account id.
+    data = {"active_id": active.id if active else "",
+            "accounts": [_record_from_account(a) for a, _p in migrated]}
+    save_json(ACCOUNTS_PATH, data)
+    enc = {}
+    for acct, password in migrated:
+        enc[acct.id] = {
+            "address": _encrypt_text(acct.address),
+            "password": _encrypt_text(password) if acct.auth == "password" else "",
+        }
+    save_json(CREDENTIALS_PATH, {"accounts": enc})
+    _remove_plaintext_credentials()
+    for acct, password in migrated:
+        if acct.auth == "password":
+            _PW_CACHE[acct.id] = password
+    return [acct for acct, _p in migrated]
+
+
+def _load_accounts():
+    """Read (or migrate) the account store; caches the result."""
+    global _ACCOUNTS, _ACTIVE_ID
+    if _ACCOUNTS is not None:
+        return _ACCOUNTS
+    data = load_json(ACCOUNTS_PATH, None)
+    records = data.get("accounts") if isinstance(data, dict) else None
+    if not isinstance(records, list):
+        records = None
+    if records is None:
+        _ACCOUNTS = _migrate_single_account()
+        # Re-read: the migration wrote accounts.json (with the active id).
+        data = load_json(ACCOUNTS_PATH, {})
+    else:
+        _ACCOUNTS = [_account_from_record(r)
+                     for r in records if isinstance(r, dict) and r.get("id")]
+    _ACTIVE_ID = data.get("active_id", "") if isinstance(data, dict) else ""
+    # Validate the cached active id against the loaded list.
+    if not any(a.id == _ACTIVE_ID for a in _ACCOUNTS):
+        _ACTIVE_ID = _ACCOUNTS[0].id if _ACCOUNTS else ""
+    return _ACCOUNTS
+
+
+def list_accounts():
+    """All configured accounts, in stored order."""
+    return list(_load_accounts())
+
+
+def active_account():
+    """The Account the app currently acts on (None when none configured)."""
+    accounts = _load_accounts()
+    for acct in accounts:
+        if acct.id == _ACTIVE_ID:
+            return acct
+    return accounts[0] if accounts else None
+
+
+def set_active_account(acct_id):
+    """Make ``acct_id`` the active account (no-op when unknown)."""
+    global _ACTIVE_ID
+    accounts = _load_accounts()
+    if not any(a.id == acct_id for a in accounts):
+        return
+    _ACTIVE_ID = acct_id
+    data = load_json(ACCOUNTS_PATH, {})
+    if isinstance(data, dict):
+        data["active_id"] = acct_id
+        save_json(ACCOUNTS_PATH, data)
+
+
+def add_account(acct, password=None, make_active=True):
+    """Append a new account (replacing one with the same id) and persist.
+
+    ``password`` is the app-password to encrypt into credentials.enc; pass
+    ``""`` to clear the stored slot, or ``None`` to keep whatever is
+    already stored for this account id.
+    """
+    accounts = _load_accounts()
+    accounts[:] = [a for a in accounts if a.id != acct.id]
+    accounts.append(acct)
+    _save_account_store()
+    if password is not None:
+        _store_encrypted_credentials(acct.id,
+                                     _encrypt_text(acct.address),
+                                     _encrypt_text(password))
+        _PW_CACHE[acct.id] = password
+    if make_active:
+        set_active_account(acct.id)
+
+
+def remove_account(acct_id):
+    """Delete an account and its stored password; returns True on removal."""
+    global _ACTIVE_ID
+    accounts = _load_accounts()
+    remaining = [a for a in accounts if a.id != acct_id]
+    if len(remaining) == len(accounts):
+        return False
+    accounts[:] = remaining
+    _save_account_store()
+    _PW_CACHE.pop(acct_id, None)
+    creds = load_json(CREDENTIALS_PATH, {})
+    stored = creds.get("accounts") if isinstance(creds, dict) else None
+    if isinstance(stored, dict) and stored.pop(acct_id, None) is not None:
+        save_json(CREDENTIALS_PATH, creds)
+    if _ACTIVE_ID == acct_id:
+        _ACTIVE_ID = remaining[0].id if remaining else ""
+        set_active_account(_ACTIVE_ID)
+    return True
+
+
+def _save_account_store():
+    """Write the cached account list back to accounts.json."""
+    save_json(ACCOUNTS_PATH, {
+        "active_id": _ACTIVE_ID or (_ACCOUNTS[0].id if _ACCOUNTS else ""),
+        "accounts": [_record_from_account(a) for a in (_ACCOUNTS or [])],
+    })
+
+
+def _store_encrypted_credentials(acct_id, address_enc, password_enc):
+    data = load_json(CREDENTIALS_PATH, {})
+    accounts = data.get("accounts")
+    if not isinstance(accounts, dict):
+        accounts = {}
+    accounts[acct_id] = {"address": address_enc, "password": password_enc}
+    data["accounts"] = accounts
+    save_json(CREDENTIALS_PATH, data)
+    _remove_plaintext_credentials()
+
+
+def current_provider():
+    """The provider id of the active account (default: ``gmail``)."""
+    acct = active_account()
+    return acct.provider if acct else "gmail"
+
+
+def provider_info(acct=None):
+    """Provider settings for ``acct`` (default: active), hosts resolved."""
+    acct = acct or active_account()
+    if acct is None:
+        return dict(PROVIDERS["gmail"])
+    return acct.provider_info()
+
+
+def imap_endpoint(acct=None):
+    """(host, port) of ``acct``'s IMAP-over-SSL server (default: active)."""
+    acct = acct or active_account()
+    if acct is None:
+        return "", 993
+    return acct.imap_endpoint()
+
+
+def smtp_endpoint(acct=None):
+    """(host, port) of ``acct``'s SMTP submission server (default: active)."""
+    acct = acct or active_account()
+    if acct is None:
+        return "", 587
+    return acct.smtp_endpoint()
+
+
+def app_password_url(pid=None):
+    """Where to create an app password for provider ``pid`` ("" when N/A).
+
+    ``pid`` names a provider from :data:`PROVIDERS`; without it, the active
+    account's provider is used.
+    """
+    if pid:
+        return (PROVIDERS.get(pid) or {}).get("app_password_url") or ""
+    return provider_info().get("app_password_url") or ""
+
+
+def trash_retention_note(acct=None):
+    """Provider-aware footnote for the delete-confirmation dialogs."""
+    acct = acct or active_account()
+    if acct is not None and acct.provider == "gmail":
+        return "(Gmail keeps trashed mail for 30 days.)"
+    return "(Trash folders usually keep deleted mail for a while.)"
 
 
 # ---------------------------------------------------------------- storage ---
@@ -284,71 +591,33 @@ def _remove_plaintext_credentials():
         save_json(CONFIG_PATH, data)
 
 
-def load_credentials(provider=None):
-    """Return (address, password) for ``provider``'s stored sign-in.
+def load_credentials(acct=None):
+    """Return (address, password) for ``acct`` (default: the active one).
 
-    ``provider`` defaults to the currently selected one.  Credentials are kept
-    per provider in the encrypted file, keyed so more accounts can be added
-    later without another migration.  App-password mode reads
-    ``~/.lookout/credentials.enc`` (migrating legacy plain-text entries out
-    of config.json, and the legacy flat credentials format, on first read).
-    OAuth mode reports the signed-in address from the encrypted token file;
-    the password slot stays empty there.
+    App-password accounts read their slot from the encrypted credentials
+    file; OAuth accounts report their address with an empty password.  The
+    first call after an upgrade migrates the old single-account state.
     """
-    pid = provider or current_provider()
-    address = password = ""
-    creds = load_json(CREDENTIALS_PATH, None)
-    if creds is not None:
-        accounts = creds.get("accounts")
-        if isinstance(accounts, dict):
-            entry = accounts.get(pid) or {}
-            address = _decrypt_text(entry.get("address", ""))
-            password = _decrypt_text(entry.get("password", ""))
-        else:
-            # Legacy flat format from older Lookout versions: it was Gmail.
-            address = _decrypt_text(creds.get("address", ""))
-            password = _decrypt_text(creds.get("password", ""))
-            if address or password:
-                save_credentials(address, password, "gmail")
-                if pid != "gmail":
-                    address = password = ""
-        # Undecryptable file (e.g. copied from another Windows account):
-        # treat both slots as missing and fall through to the OAuth overlay.
-    else:
-        # Legacy path: older versions stored plain text in config.json.
-        data = load_json(CONFIG_PATH, {})
-        address = data.get("address", "")
-        password = data.get("password", "")
-        if address or password:
-            save_credentials(address, password, "gmail")
-    if (not address and pid == "gmail"
-            and get_setting("auth_mode", "password") == "oauth"):
-        try:
-            from .oauth import signed_in_address
-            address = signed_in_address() or ""
-        except Exception:
-            pass
-    return address, password
+    acct = acct or active_account()
+    if acct is None:
+        return "", ""
+    return acct.address, acct.password() if acct.auth == "password" else ""
 
 
-def save_credentials(address, password, provider=None):
-    """Encrypt one provider's credentials and purge plain-text copies.
+def save_credentials(address, password, acct=None):
+    """Store one account's credentials encrypted, purging plain-text copies.
 
-    Stored per provider (keyed by provider id) so future multi-account support
-    needs no further migration.
+    ``acct`` defaults to the active account; passing an Account updates its
+    slots in place.
     """
-    pid = provider or current_provider()
-    data = load_json(CREDENTIALS_PATH, {})
-    accounts = data.get("accounts")
-    if not isinstance(accounts, dict):
-        accounts = {}
-    accounts[pid] = {
-        "address": _encrypt_text(address.strip()),
-        "password": _encrypt_text(password),
-    }
-    data["accounts"] = accounts
-    save_json(CREDENTIALS_PATH, data)
-    _remove_plaintext_credentials()
+    acct = acct or active_account()
+    if acct is None:
+        return
+    acct.address = (address or "").strip()
+    _store_encrypted_credentials(acct.id,
+                                 _encrypt_text(acct.address),
+                                 _encrypt_text(password or ""))
+    _PW_CACHE[acct.id] = password or ""
 
 
 def get_setting(key, default=None):
@@ -389,17 +658,20 @@ def display_name(address):
 # ------------------------------------------------------------------- setup ---
 
 class SetupDialog(QDialog):
-    """Asks which provider to use and how to sign in to it.
+    """Adds or edits one mail account.
 
-    Providers other than Gmail use an app password (or whatever the custom
-    provider requires); only Gmail offers the OAuth mode in this version.
+    With ``account=None`` the dialog adds a new account (and makes it the
+    active one); passing an existing Account edits it in place.  Providers
+    other than Gmail use an app password (or whatever the custom provider
+    requires); only Gmail offers the OAuth mode in this version.
     """
 
-    def __init__(self, parent=None, on_saved=None):
+    def __init__(self, parent=None, on_saved=None, account=None):
         super().__init__(parent)
         self.on_saved = on_saved
+        self._account = account
         self._thread = None
-        self.setWindowTitle("Account Setup")
+        self.setWindowTitle("Edit account" if account else "Add account")
         self.setMinimumWidth(480)
 
         layout = QVBoxLayout(self)
@@ -409,8 +681,9 @@ class SetupDialog(QDialog):
         self.provider_combo = QComboBox()
         for pid in PROVIDER_ORDER:
             self.provider_combo.addItem(PROVIDERS[pid]["label"], pid)
+        initial_pid = account.provider if account else current_provider()
         self.provider_combo.setCurrentIndex(
-            max(self.provider_combo.findData(current_provider()), 0))
+            max(self.provider_combo.findData(initial_pid), 0))
         form.addRow("Mail provider:", self.provider_combo)
 
         self.mode_combo = QComboBox()
@@ -424,6 +697,8 @@ class SetupDialog(QDialog):
 
         self.client_id_entry = QLineEdit(get_setting(OAUTH_CLIENT_ID_SETTING, ""))
         form.addRow("OAuth client ID:", self.client_id_entry)
+        self.client_id_entry.setToolTip(
+            "Shared by all Google accounts on this machine.")
 
         from .oauth import client_secret
         self.secret_entry = QLineEdit(client_secret())
@@ -496,15 +771,23 @@ class SetupDialog(QDialog):
         if info.get("oauth"):
             self.mode_combo.addItems(["Google sign-in (OAuth)", "App password"])
             self.mode_combo.setCurrentIndex(
-                0 if get_setting("auth_mode", "password") == "oauth" else 1)
+                0 if (self._account and self._account.auth == "oauth") else 1)
         else:
             self.mode_combo.addItem("App password")
         self.mode_combo.blockSignals(False)
 
-        # Pre-fill whatever is stored for this provider.
-        address, password = load_credentials(pid)
-        self.address_entry.setText(address)
-        self.password_entry.setText(password)
+        # Pre-fill the account being edited; a new account starts blank,
+        # except for the custom-provider server fields (shared defaults).
+        if self._account is not None:
+            self.address_entry.setText(self._account.address)
+            self.password_entry.setText(self._account.password())
+        elif pid == "custom":
+            self.imap_host_entry.setText(get_setting(CUSTOM_IMAP_HOST_SETTING, ""))
+            self.imap_port_entry.setText(
+                str(get_setting(CUSTOM_IMAP_PORT_SETTING, 993)))
+            self.smtp_host_entry.setText(get_setting(CUSTOM_SMTP_HOST_SETTING, ""))
+            self.smtp_port_entry.setText(
+                str(get_setting(CUSTOM_SMTP_PORT_SETTING, 587)))
 
         self._mode_changed()
 
@@ -550,6 +833,17 @@ class SetupDialog(QDialog):
         if url:
             webbrowser.open(url)
 
+    def _new_account_id(self, pid, address):
+        """A unique ``provider:address`` id for a new account."""
+        base = "%s:%s" % (pid, (address or "").lower())
+        existing = {a.id for a in list_accounts()}
+        if base not in existing:
+            return base
+        n = 2
+        while "%s#%d" % (base, n) in existing:
+            n += 1
+        return "%s#%d" % (base, n)
+
     def _save(self):
         pid = self._selected_provider()
         if pid == "custom":
@@ -566,7 +860,6 @@ class SetupDialog(QDialog):
             set_setting(CUSTOM_SMTP_HOST_SETTING, smtp_host)
             set_setting(CUSTOM_SMTP_PORT_SETTING, self.smtp_port_entry.text().strip())
         if self._oauth_mode_active():
-            set_current_provider(pid)
             self._start_oauth()
             return
         address = self.address_entry.text().strip()
@@ -579,10 +872,22 @@ class SetupDialog(QDialog):
             QMessageBox.warning(self, "Account Setup",
                                 "Please enter an app password.")
             return
-        set_current_provider(pid)
-        save_credentials(address, password, pid)
-        from .oauth import set_auth_mode
-        set_auth_mode("password")
+        if self._account is not None:
+            # Editing in place: keep the id (and thus the stored password
+            # slot); the provider may have changed.
+            self._account.provider = pid
+            self._account.auth = "password"
+            self._account.address = address
+            acct = self._account
+        else:
+            acct = Account(self._new_account_id(pid, address), pid,
+                          address=address, auth="password")
+        if pid == "custom":
+            acct.imap_host = self.imap_host_entry.text().strip()
+            acct.imap_port = self.imap_port_entry.text().strip() or 993
+            acct.smtp_host = self.smtp_host_entry.text().strip()
+            acct.smtp_port = self.smtp_port_entry.text().strip() or 587
+        add_account(acct, password=password, make_active=True)
         if self.on_saved:
             self.on_saved(address)
         self.accept()
@@ -610,6 +915,16 @@ class SetupDialog(QDialog):
 
     def _oauth_done(self, address):
         self._set_busy(False)
+        pid = "gmail"
+        if self._account is not None:
+            self._account.provider = pid
+            self._account.auth = "oauth"
+            self._account.address = address
+            acct = self._account
+        else:
+            acct = Account(self._new_account_id(pid, address), pid,
+                          address=address, auth="oauth")
+        add_account(acct, password="", make_active=True)
         if self.on_saved:
             self.on_saved(address)
         self.accept()
