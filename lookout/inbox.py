@@ -34,8 +34,8 @@ from PyQt5.QtWidgets import (
 )
 
 from .cache import load_listing, save_listing
-from .config import (IMAP_HOST, IMAP_PORT, decode_mime_words, get_setting,
-                     load_credentials)
+from .config import (decode_mime_words, get_setting, imap_endpoint,
+                     load_credentials, trash_retention_note)
 from . import net
 from .net import is_network_error, with_retries
 from .search import build_criteria
@@ -46,6 +46,12 @@ from .worker import run_async
 def _imap_quote(name):
     """Quote an IMAP folder name for commands like SELECT."""
     return '"%s"' % name.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _imap():
+    """A fresh IMAP4_SSL connection to the current provider's server."""
+    host, port = imap_endpoint()
+    return imaplib.IMAP4_SSL(host, port)
 
 
 # ------------------------------------------------------- reply / forward ---
@@ -518,7 +524,7 @@ class InboxWindow(QDialog):
     def _list_folders(address, password):
         """Return the account's folders, INBOX first, then alphabetical."""
         folders = []
-        with imaplib.IMAP4_SSL(IMAP_HOST) as imap:
+        with _imap() as imap:
             login_imap(imap, address, password)
             _, data = imap.list()
             for line in data or []:
@@ -616,7 +622,7 @@ class InboxWindow(QDialog):
     @staticmethod
     def _create_folder(address, password, name):
         """Create a new folder/label on the server."""
-        with imaplib.IMAP4_SSL(IMAP_HOST) as imap:
+        with _imap() as imap:
             login_imap(imap, address, password)
             imap.create(_imap_quote(name))
 
@@ -628,7 +634,7 @@ class InboxWindow(QDialog):
         the result reflects the mailbox at delete time, not when the menu
         was opened.
         """
-        with imaplib.IMAP4_SSL(IMAP_HOST) as imap:
+        with _imap() as imap:
             login_imap(imap, address, password)
             typ, _data = imap.select(_imap_quote(name), readonly=True)
             if typ != "OK":
@@ -682,7 +688,7 @@ class InboxWindow(QDialog):
         rows = []
         ids = []
         total = 0
-        with imaplib.IMAP4_SSL(IMAP_HOST) as imap:
+        with _imap() as imap:
             login_imap(imap, address, password)
             imap.select(_imap_quote(folder))
             _, data = imap.search(None, criteria or "ALL")
@@ -697,9 +703,12 @@ class InboxWindow(QDialog):
                 ids = [i.decode() if isinstance(i, bytes) else str(i)
                        for i in page_ids]
                 id_set = ",".join(ids)
+                # FLAGS must be requested explicitly: without it the server
+                # omits flag info from each FETCH part, and every row would
+                # look unread.
                 _, msg_data = imap.fetch(
                     id_set,
-                    "(BODY.PEEK[HEADER.FIELDS (FROM DATE SUBJECT)])")
+                    "(FLAGS BODY.PEEK[HEADER.FIELDS (FROM DATE SUBJECT)])")
                 for part in msg_data:
                     # A multi-id fetch yields ragged response tuples; keep
                     # only the (flags, header-bytes) pairs.
@@ -811,7 +820,7 @@ class InboxWindow(QDialog):
 
     @staticmethod
     def _open_fetch(address, password, server_id, folder="INBOX"):
-        with imaplib.IMAP4_SSL(IMAP_HOST) as imap:
+        with _imap() as imap:
             login_imap(imap, address, password)
             imap.select(_imap_quote(folder))
             _, msg_data = imap.fetch(server_id, "(BODY.PEEK[])")
@@ -936,7 +945,7 @@ class InboxWindow(QDialog):
         target is Trash.
         """
         id_set = ",".join(ids)
-        with imaplib.IMAP4_SSL(IMAP_HOST) as imap:
+        with _imap() as imap:
             login_imap(imap, address, password)
             imap.select(_imap_quote(folder))
             imap.copy(id_set, _imap_quote(target))
@@ -971,7 +980,7 @@ class InboxWindow(QDialog):
     @staticmethod
     def _store_seen(address, password, ids, folder, seen):
         id_set = ",".join(ids)
-        with imaplib.IMAP4_SSL(IMAP_HOST) as imap:
+        with _imap() as imap:
             login_imap(imap, address, password)
             imap.select(_imap_quote(folder))
             imap.store(id_set, "+FLAGS" if seen else "-FLAGS", "\\Seen")
@@ -1008,8 +1017,8 @@ class InboxWindow(QDialog):
         folder = self._folder or "INBOX"
         upper = folder.upper()
         if upper == "INBOX":
-            question = ("Move %d message(s) to Trash?\n"
-                        "(Gmail keeps trashed mail for 30 days.)" % len(ids))
+            question = ("Move %d message(s) to Trash?\n%s"
+                        % (len(ids), trash_retention_note()))
         elif "TRASH" in upper:
             question = "Permanently delete %d message(s)?" % len(ids)
         else:
@@ -1047,7 +1056,7 @@ class InboxWindow(QDialog):
             question = "Permanently delete this message?"
         else:
             question = "Move this message to Trash?\n"
-            question += "(Gmail keeps trashed mail for 30 days.)"
+            question += trash_retention_note()
         answer = QMessageBox.question(
             self, "Confirm", question,
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
@@ -1085,7 +1094,7 @@ class InboxWindow(QDialog):
         (kept 30 days) no matter how that setting is configured.
         """
         id_set = ",".join(ids)
-        with imaplib.IMAP4_SSL(IMAP_HOST) as imap:
+        with _imap() as imap:
             login_imap(imap, address, password)
             imap.select(_imap_quote(folder))
             if "TRASH" not in folder.upper():

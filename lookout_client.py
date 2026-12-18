@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Lookout - primary entry point.
 
-A small desktop email client for Gmail built on PyQt5 for the UI, with the
-Python standard library (smtplib, imaplib) doing the mail plumbing.
+A small desktop email client for Gmail, Outlook.com, Yahoo Mail, iCloud
+Mail and custom IMAP providers, built on PyQt5 for the UI, with the Python
+standard library (smtplib, imaplib) doing the mail plumbing.
 
-First run asks how you want to sign in:
+First run asks which provider to use and how you want to sign in:
 
 * **Google sign-in (OAuth)** \u2014 needs a free "Desktop app" OAuth client ID
   from the Google Cloud Console (see README.md for the setup steps).
-* **App password** \u2014 https://myaccount.google.com/apppasswords
-  (app passwords require 2-Step Verification to be enabled on the account).
+* **App password** \u2014 provider-specific (Gmail, Yahoo Mail, iCloud Mail);
+  README.md lists the setup page for each provider.
 """
 
 import sys

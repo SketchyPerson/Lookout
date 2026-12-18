@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Lookout - a small desktop email client for Gmail.
+"""Lookout - a small desktop email client for Gmail, Outlook.com,
+Yahoo Mail, iCloud Mail and custom IMAP providers.
 
 A PyQt5 email client, split into focused sub-modules:
 
@@ -14,15 +15,19 @@ The package re-exports the full public API so callers can simply
 
 from .config import (
     APP_NAME,
-    APP_PASSWORD_URL,
     CONFIG_DIR,
     CONFIG_PATH,
     ADDRESSES_PATH,
     CREDENTIALS_PATH,
-    SMTP_HOST,
-    SMTP_PORT,
-    IMAP_HOST,
-    IMAP_PORT,
+    PROVIDERS,
+    PROVIDER_ORDER,
+    current_provider,
+    set_current_provider,
+    provider_info,
+    imap_endpoint,
+    smtp_endpoint,
+    app_password_url,
+    trash_retention_note,
     load_json,
     save_json,
     load_credentials,
@@ -53,7 +58,6 @@ from .theme import (
 __all__ = [
     # constants / settings
     "APP_NAME",
-    "APP_PASSWORD_URL",
     "get_setting",
     "set_setting",
     "CONFIG_DIR",
@@ -61,10 +65,16 @@ __all__ = [
     "ADDRESSES_PATH",
     "CREDENTIALS_PATH",
     "OAUTH_TOKENS_PATH",
-    "SMTP_HOST",
-    "SMTP_PORT",
-    "IMAP_HOST",
-    "IMAP_PORT",
+    # providers
+    "PROVIDERS",
+    "PROVIDER_ORDER",
+    "current_provider",
+    "set_current_provider",
+    "provider_info",
+    "imap_endpoint",
+    "smtp_endpoint",
+    "app_password_url",
+    "trash_retention_note",
     # persistence
     "load_json",
     "save_json",

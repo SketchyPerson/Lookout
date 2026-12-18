@@ -42,9 +42,127 @@ ADDRESSES_PATH = os.path.join(CONFIG_DIR, "addresses.json")
 CREDENTIALS_PATH = os.path.join(CONFIG_DIR, "credentials.enc")
 FERNET_KEY_PATH = os.path.join(CONFIG_DIR, "secret.key")
 
-SMTP_HOST, SMTP_PORT = "smtp.gmail.com", 587
-IMAP_HOST, IMAP_PORT = "imap.gmail.com", 993
-APP_PASSWORD_URL = "https://myaccount.google.com/apppasswords"
+# ---------------------------------------------------------------- providers ---
+# One entry per supported mail provider.  "custom" reads its server hosts from
+# user settings, so it has no fixed values of its own.
+PROVIDERS = {
+    "gmail": {
+        "label": "Gmail",
+        "imap_host": "imap.gmail.com", "imap_port": 993,
+        "smtp_host": "smtp.gmail.com", "smtp_port": 587,
+        "app_password_url": "https://myaccount.google.com/apppasswords",
+        "password_hint": "Gmail needs an \u201capp password\u201d (not your normal "
+                         "password). Create one at myaccount.google.com/apppasswords "
+                         "(requires 2-Step Verification).",
+        "oauth": True,
+    },
+    "outlook": {
+        "label": "Outlook.com",
+        "imap_host": "outlook.office365.com", "imap_port": 993,
+        "smtp_host": "smtp.office365.com", "smtp_port": 587,
+        "app_password_url": "",
+        "password_hint": "Note: Microsoft has retired basic username/password IMAP "
+                         "and SMTP access for personal Outlook.com accounts, so "
+                         "app-password sign-in only works where the account or "
+                         "tenant still allows it.",
+        "oauth": False,
+    },
+    "yahoo": {
+        "label": "Yahoo Mail",
+        "imap_host": "imap.mail.yahoo.com", "imap_port": 993,
+        "smtp_host": "smtp.mail.yahoo.com", "smtp_port": 587,
+        "app_password_url": "https://login.yahoo.com/account/security",
+        "password_hint": "Yahoo Mail requires an app password (Account security "
+                         "\u2192 App passwords); your normal Yahoo password will "
+                         "not work over IMAP/SMTP.",
+        "oauth": False,
+    },
+    "icloud": {
+        "label": "iCloud Mail",
+        "imap_host": "imap.mail.me.com", "imap_port": 993,
+        "smtp_host": "smtp.mail.me.com", "smtp_port": 587,
+        "app_password_url": "https://appleid.apple.com",
+        "password_hint": "iCloud Mail requires an app-specific password, generated "
+                         "under Sign-In and Security at appleid.apple.com.",
+        "oauth": False,
+    },
+    "custom": {
+        "label": "Custom (IMAP/SMTP)\u2026",
+        "imap_host": "", "imap_port": 993,
+        "smtp_host": "", "smtp_port": 587,
+        "app_password_url": "",
+        "password_hint": "Enter your provider\u2019s IMAP and SMTP servers below "
+                         "(your provider\u2019s help pages list the exact values, "
+                         "plus whether it needs an app password).",
+        "oauth": False,
+    },
+}
+PROVIDER_ORDER = ("gmail", "outlook", "yahoo", "icloud", "custom")
+PROVIDER_SETTING = "provider"
+CUSTOM_IMAP_HOST_SETTING = "custom_imap_host"
+CUSTOM_IMAP_PORT_SETTING = "custom_imap_port"
+CUSTOM_SMTP_HOST_SETTING = "custom_smtp_host"
+CUSTOM_SMTP_PORT_SETTING = "custom_smtp_port"
+
+
+def current_provider():
+    """The provider id of the configured account (default: ``gmail``)."""
+    pid = get_setting(PROVIDER_SETTING, "gmail")
+    return pid if pid in PROVIDERS else "gmail"
+
+
+def set_current_provider(pid):
+    set_setting(PROVIDER_SETTING, pid if pid in PROVIDERS else "gmail")
+
+
+def _as_port(value, default):
+    try:
+        port = int(str(value).strip())
+        return port if 0 < port < 65536 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def provider_info(pid=None):
+    """Provider settings for ``pid`` (default: current), hosts resolved.
+
+    For ``custom`` the hosts/ports come from user settings; every other
+    provider uses the fixed values in :data:`PROVIDERS`.
+    """
+    pid = pid or current_provider()
+    info = dict(PROVIDERS.get(pid) or PROVIDERS["gmail"])
+    if pid == "custom":
+        info["imap_host"] = (get_setting(CUSTOM_IMAP_HOST_SETTING, "") or "").strip()
+        info["imap_port"] = _as_port(get_setting(CUSTOM_IMAP_PORT_SETTING, 993), 993)
+        info["smtp_host"] = (get_setting(CUSTOM_SMTP_HOST_SETTING, "") or "").strip()
+        info["smtp_port"] = _as_port(get_setting(CUSTOM_SMTP_PORT_SETTING, 587), 587)
+    return info
+
+
+def imap_endpoint():
+    """(host, port) of the current provider's IMAP-over-SSL server."""
+    info = provider_info()
+    return info["imap_host"], info["imap_port"]
+
+
+def smtp_endpoint():
+    """(host, port) of the current provider's SMTP submission server."""
+    info = provider_info()
+    return info["smtp_host"], info["smtp_port"]
+
+
+def app_password_url(pid=None):
+    """Where to create an app password for ``pid`` ("" when N/A)."""
+    return provider_info(pid).get("app_password_url") or ""
+
+
+def trash_retention_note():
+    """Provider-aware footnote for the delete-confirmation dialogs."""
+    if current_provider() == "gmail":
+        return "(Gmail keeps trashed mail for 30 days.)"
+    return "(Trash folders usually keep deleted mail for a while.)"
+
+
 # Settings keys shared with lookout.oauth (kept here so config never imports it).
 AUTH_MODE_SETTING = "auth_mode"
 OAUTH_CLIENT_ID_SETTING = "oauth_client_id"
@@ -166,19 +284,34 @@ def _remove_plaintext_credentials():
         save_json(CONFIG_PATH, data)
 
 
-def load_credentials():
-    """Return (address, password) for the active sign-in method.
+def load_credentials(provider=None):
+    """Return (address, password) for ``provider``'s stored sign-in.
 
-    App-password mode reads the encrypted credentials file (migrating legacy
-    plain-text entries out of config.json on first read).  OAuth mode reports
-    the signed-in address from the encrypted token file; the password slot
-    stays empty there.
+    ``provider`` defaults to the currently selected one.  Credentials are kept
+    per provider in the encrypted file, keyed so more accounts can be added
+    later without another migration.  App-password mode reads
+    ``~/.lookout/credentials.enc`` (migrating legacy plain-text entries out
+    of config.json, and the legacy flat credentials format, on first read).
+    OAuth mode reports the signed-in address from the encrypted token file;
+    the password slot stays empty there.
     """
+    pid = provider or current_provider()
     address = password = ""
     creds = load_json(CREDENTIALS_PATH, None)
     if creds is not None:
-        address = _decrypt_text(creds.get("address", ""))
-        password = _decrypt_text(creds.get("password", ""))
+        accounts = creds.get("accounts")
+        if isinstance(accounts, dict):
+            entry = accounts.get(pid) or {}
+            address = _decrypt_text(entry.get("address", ""))
+            password = _decrypt_text(entry.get("password", ""))
+        else:
+            # Legacy flat format from older Lookout versions: it was Gmail.
+            address = _decrypt_text(creds.get("address", ""))
+            password = _decrypt_text(creds.get("password", ""))
+            if address or password:
+                save_credentials(address, password, "gmail")
+                if pid != "gmail":
+                    address = password = ""
         # Undecryptable file (e.g. copied from another Windows account):
         # treat both slots as missing and fall through to the OAuth overlay.
     else:
@@ -187,8 +320,9 @@ def load_credentials():
         address = data.get("address", "")
         password = data.get("password", "")
         if address or password:
-            save_credentials(address, password)
-    if not address and get_setting("auth_mode", "password") == "oauth":
+            save_credentials(address, password, "gmail")
+    if (not address and pid == "gmail"
+            and get_setting("auth_mode", "password") == "oauth"):
         try:
             from .oauth import signed_in_address
             address = signed_in_address() or ""
@@ -197,12 +331,23 @@ def load_credentials():
     return address, password
 
 
-def save_credentials(address, password):
-    """Encrypt credentials into their own file and purge plain-text copies."""
-    save_json(CREDENTIALS_PATH, {
+def save_credentials(address, password, provider=None):
+    """Encrypt one provider's credentials and purge plain-text copies.
+
+    Stored per provider (keyed by provider id) so future multi-account support
+    needs no further migration.
+    """
+    pid = provider or current_provider()
+    data = load_json(CREDENTIALS_PATH, {})
+    accounts = data.get("accounts")
+    if not isinstance(accounts, dict):
+        accounts = {}
+    accounts[pid] = {
         "address": _encrypt_text(address.strip()),
         "password": _encrypt_text(password),
-    })
+    }
+    data["accounts"] = accounts
+    save_json(CREDENTIALS_PATH, data)
     _remove_plaintext_credentials()
 
 
@@ -244,7 +389,11 @@ def display_name(address):
 # ------------------------------------------------------------------- setup ---
 
 class SetupDialog(QDialog):
-    """Asks how to sign in: Google OAuth or an app password."""
+    """Asks which provider to use and how to sign in to it.
+
+    Providers other than Gmail use an app password (or whatever the custom
+    provider requires); only Gmail offers the OAuth mode in this version.
+    """
 
     def __init__(self, parent=None, on_saved=None):
         super().__init__(parent)
@@ -256,18 +405,21 @@ class SetupDialog(QDialog):
         layout = QVBoxLayout(self)
         form = QFormLayout()
         self._form = form
-        address, password = load_credentials()
+
+        self.provider_combo = QComboBox()
+        for pid in PROVIDER_ORDER:
+            self.provider_combo.addItem(PROVIDERS[pid]["label"], pid)
+        self.provider_combo.setCurrentIndex(
+            max(self.provider_combo.findData(current_provider()), 0))
+        form.addRow("Mail provider:", self.provider_combo)
 
         self.mode_combo = QComboBox()
-        self.mode_combo.addItems(["Google sign-in (OAuth)", "App password"])
-        self.mode_combo.setCurrentIndex(
-            0 if get_setting("auth_mode", "password") == "oauth" else 1)
         form.addRow("Sign in with:", self.mode_combo)
 
-        self.address_entry = QLineEdit(address)
-        self.password_entry = QLineEdit(password)
+        self.address_entry = QLineEdit()
+        self.password_entry = QLineEdit()
         self.password_entry.setEchoMode(QLineEdit.Password)
-        form.addRow("Gmail address:", self.address_entry)
+        form.addRow("Email address:", self.address_entry)
         form.addRow("App password:", self.password_entry)
 
         self.client_id_entry = QLineEdit(get_setting(OAUTH_CLIENT_ID_SETTING, ""))
@@ -278,8 +430,23 @@ class SetupDialog(QDialog):
         self.secret_entry.setEchoMode(QLineEdit.Password)
         self.secret_entry.setPlaceholderText("optional \u2014 from the client JSON download")
         form.addRow("OAuth client secret:", self.secret_entry)
+
+        # Custom-provider server fields (visible only for that provider).
+        self.imap_host_entry = QLineEdit(get_setting(CUSTOM_IMAP_HOST_SETTING, ""))
+        self.imap_port_entry = QLineEdit(str(get_setting(CUSTOM_IMAP_PORT_SETTING, 993)))
+        self.smtp_host_entry = QLineEdit(get_setting(CUSTOM_SMTP_HOST_SETTING, ""))
+        self.smtp_port_entry = QLineEdit(str(get_setting(CUSTOM_SMTP_PORT_SETTING, 587)))
+        self.imap_host_entry.setPlaceholderText("e.g. imap.example.com")
+        self.imap_port_entry.setPlaceholderText("993")
+        self.smtp_host_entry.setPlaceholderText("e.g. smtp.example.com")
+        self.smtp_port_entry.setPlaceholderText("587")
+        form.addRow("IMAP host:", self.imap_host_entry)
+        form.addRow("IMAP port:", self.imap_port_entry)
+        form.addRow("SMTP host:", self.smtp_host_entry)
+        form.addRow("SMTP port:", self.smtp_port_entry)
         layout.addLayout(form)
 
+        self.provider_combo.currentIndexChanged.connect(self._provider_changed)
         self.mode_combo.currentIndexChanged.connect(self._mode_changed)
 
         self.hint = QLabel("")
@@ -291,7 +458,7 @@ class SetupDialog(QDialog):
         layout.addWidget(self.hint)
 
         buttons = QHBoxLayout()
-        self.open_btn = QPushButton("Open Google app-password page")
+        self.open_btn = QPushButton("Open app-password page")
         self.open_btn.clicked.connect(self._open_help)
         buttons.addWidget(self.open_btn)
         buttons.addStretch(1)
@@ -304,20 +471,62 @@ class SetupDialog(QDialog):
         buttons.addWidget(self.cancel_btn)
         layout.addLayout(buttons)
 
-        self._mode_changed(self.mode_combo.currentIndex())
+        self._provider_changed()
         self.exec_()
 
-    def _mode_changed(self, index):
-        """Show the address/password fields or the OAuth client-ID field."""
-        oauth = index == 0
+    # ------------------------------------------------------------- modes ---
+
+    def _selected_provider(self):
+        return self.provider_combo.currentData() or "gmail"
+
+    def _oauth_mode_active(self):
+        """True when the dialog is showing Google OAuth sign-in."""
+        return (bool(PROVIDERS.get(self._selected_provider(), {}).get("oauth"))
+                and self.mode_combo.count() > 1
+                and self.mode_combo.currentIndex() == 0)
+
+    def _provider_changed(self, _index=None):
+        """Rebuild the sign-in modes and fields for the chosen provider."""
+        pid = self._selected_provider()
+        info = PROVIDERS.get(pid) or PROVIDERS["gmail"]
+
+        # The mode list depends on the provider: only Gmail offers OAuth.
+        self.mode_combo.blockSignals(True)
+        self.mode_combo.clear()
+        if info.get("oauth"):
+            self.mode_combo.addItems(["Google sign-in (OAuth)", "App password"])
+            self.mode_combo.setCurrentIndex(
+                0 if get_setting("auth_mode", "password") == "oauth" else 1)
+        else:
+            self.mode_combo.addItem("App password")
+        self.mode_combo.blockSignals(False)
+
+        # Pre-fill whatever is stored for this provider.
+        address, password = load_credentials(pid)
+        self.address_entry.setText(address)
+        self.password_entry.setText(password)
+
+        self._mode_changed()
+
+    def _mode_changed(self, _index=None):
+        """Show only the fields the current provider/mode needs."""
+        pid = self._selected_provider()
+        info = PROVIDERS.get(pid) or PROVIDERS["gmail"]
+        oauth = self._oauth_mode_active()
+        custom = pid == "custom"
         for widget, visible in ((self.address_entry, not oauth),
                                 (self.password_entry, not oauth),
                                 (self.client_id_entry, oauth),
-                                (self.secret_entry, oauth)):
+                                (self.secret_entry, oauth),
+                                (self.imap_host_entry, custom),
+                                (self.imap_port_entry, custom),
+                                (self.smtp_host_entry, custom),
+                                (self.smtp_port_entry, custom)):
             widget.setVisible(visible)
             label = self._form.labelForField(widget)
             if label is not None:
                 label.setVisible(visible)
+        self.open_btn.setVisible(bool(info.get("app_password_url")) or oauth)
         if oauth:
             self.hint.setText(
                 "OAuth needs a free \u201cDesktop app\u201d client ID from the "
@@ -328,21 +537,36 @@ class SetupDialog(QDialog):
             self.open_btn.setText("Open Google Cloud credentials page")
             self.save_btn.setText("Sign in with Google\u2026")
         else:
-            self.hint.setText(
-                "Gmail needs an \u201capp password\u201d (not your normal "
-                "password).\n"
-                "Create one at myaccount.google.com/apppasswords")
-            self.open_btn.setText("Open Google app-password page")
+            self.hint.setText(info.get("password_hint") or "")
+            self.open_btn.setText("Open app-password page")
             self.save_btn.setText("Save")
 
     def _open_help(self):
-        from .oauth import CLOUD_CONSOLE_URL
-        webbrowser.open(CLOUD_CONSOLE_URL
-                        if self.mode_combo.currentIndex() == 0
-                        else APP_PASSWORD_URL)
+        if self._oauth_mode_active():
+            from .oauth import CLOUD_CONSOLE_URL
+            webbrowser.open(CLOUD_CONSOLE_URL)
+            return
+        url = app_password_url(self._selected_provider())
+        if url:
+            webbrowser.open(url)
 
     def _save(self):
-        if self.mode_combo.currentIndex() == 0:
+        pid = self._selected_provider()
+        if pid == "custom":
+            imap_host = self.imap_host_entry.text().strip()
+            smtp_host = self.smtp_host_entry.text().strip()
+            if not imap_host or not smtp_host:
+                QMessageBox.warning(
+                    self, "Account Setup",
+                    "Enter both an IMAP host and an SMTP host for your "
+                    "custom provider.")
+                return
+            set_setting(CUSTOM_IMAP_HOST_SETTING, imap_host)
+            set_setting(CUSTOM_IMAP_PORT_SETTING, self.imap_port_entry.text().strip())
+            set_setting(CUSTOM_SMTP_HOST_SETTING, smtp_host)
+            set_setting(CUSTOM_SMTP_PORT_SETTING, self.smtp_port_entry.text().strip())
+        if self._oauth_mode_active():
+            set_current_provider(pid)
             self._start_oauth()
             return
         address = self.address_entry.text().strip()
@@ -355,7 +579,8 @@ class SetupDialog(QDialog):
             QMessageBox.warning(self, "Account Setup",
                                 "Please enter an app password.")
             return
-        save_credentials(address, password)
+        set_current_provider(pid)
+        save_credentials(address, password, pid)
         from .oauth import set_auth_mode
         set_auth_mode("password")
         if self.on_saved:

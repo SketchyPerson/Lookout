@@ -25,7 +25,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
 )
 
-from .config import SMTP_HOST, SMTP_PORT, AddressBookDialog, load_credentials
+from .config import AddressBookDialog, load_credentials, smtp_endpoint
 from .net import with_retries
 from .oauth import have_account, login_smtp
 from .worker import run_async
@@ -248,7 +248,8 @@ class ComposeDialog(QDialog):
             maintype, subtype = (ctype or "application/octet-stream").split("/", 1)
             message.add_attachment(data, maintype=maintype, subtype=subtype,
                                    filename=os.path.basename(path))
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as smtp:
+        host, port = smtp_endpoint()
+        with smtplib.SMTP(host, port, timeout=30) as smtp:
             smtp.ehlo()
             smtp.starttls()  # port 587 requires STARTTLS, not implicit SSL
             smtp.ehlo()
