@@ -1,6 +1,7 @@
 # Lookout
 
-A small desktop Gmail client, rebuilt with PyQt5. Mail logic (IMAP/SMTP) uses the Python standard library.
+A small desktop email client for **Gmail, Outlook.com, Yahoo Mail, iCloud
+Mail, and any custom IMAP provider**, rebuilt with PyQt5. Mail logic (IMAP/SMTP) uses the Python standard library.
 
 Lookout adds Google OAuth 2.0 sign-in as an alternative to app
 passwords: pick "Google sign-in (OAuth)" in Account settings, and the app
@@ -58,11 +59,25 @@ This version adds seven improvements:
   Qt's rich-text engine (QTextBrowser), which still renders tables,
   fonts, colors, images and links.
 
+--- Providers
+
+Account settings (Settings menu → "Account settings…") starts with a
+**Mail provider** choice. Each provider's credentials are stored separately
+(keyed by provider), encrypted at rest:
+
+| Provider | Sign-in | Notes |
+|---|---|---|
+| Gmail | Google OAuth or app password | App passwords require 2-Step Verification |
+| Outlook.com | App password | Microsoft has retired basic IMAP/SMTP auth for personal accounts; app-password sign-in only works where the account or tenant still allows it |
+| Yahoo Mail | App password | Generate one under Account security → App passwords |
+| iCloud Mail | App-specific password | Generate at appleid.apple.com (Sign-In and Security) |
+| Custom (IMAP/SMTP)… | Password | Enter any provider's IMAP/SMTP hosts and ports |
+
 --- Run
 
 python lookout_client.py
 
-First run asks how you want to sign in:
+First run asks which provider to use and how you want to sign in:
 
 **Google sign-in (OAuth)** — one-time setup (~5 minutes):
 
@@ -84,21 +99,22 @@ First run asks how you want to sign in:
    (The secret is stored encrypted as well; for a desktop client it is not
    a true secret — PKCE plus the loopback redirect is what protects you.)
 
-**App password** — your Gmail address plus an app password
-(https://myaccount.google.com/apppasswords — requires 2-Step Verification).
+**App password** — your address plus a provider-specific app password
+(Gmail: https://myaccount.google.com/apppasswords, requires 2-Step
+Verification; Yahoo Mail and iCloud Mail also require app passwords; custom
+IMAP providers vary).
 
-You can switch between the two modes at any time in Account settings.
+You can switch providers and sign-in modes at any time in Account settings.
+(OAuth sign-in is Google-only in this version.)
 
 --- Structure
 
 - `lookout_client.py` — entry point, main window
-- `lookout/config.py` — settings, credentials, address book; user preferences
-  persist in `~/.lookout/config.json`
-- Credentials (Gmail address + app password) are encrypted at rest in their
-  own file, `~/.lookout/credentials.enc` — Windows DPAPI on Windows
-  (bound to your user account), Fernet with a local key file elsewhere.
-  Older plain-text copies in `config.json` are migrated and removed
-  automatically on first read.
+- `lookout/config.py` — settings, the provider registry (Gmail, Outlook.com,
+  Yahoo Mail, iCloud Mail, custom IMAP/SMTP), credentials, address book;
+  user preferences persist in `~/.lookout/config.json`
+- Credentials (address + app password, keyed per provider) are encrypted at
+  rest in their own file, `~/.lookout/credentials.enc` — Windows DPAPI on Windows
 - `lookout/cache.py` — local cache of the newest page per folder; the listing
   appears instantly on launch from cache, then refreshes in the background
 - Folder browsing: a dropdown next to Refresh lists the account's IMAP
