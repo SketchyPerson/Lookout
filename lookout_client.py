@@ -17,10 +17,12 @@ import sys
 
 from PyQt5.QtWidgets import (
     QApplication,
+    QComboBox,
     QHBoxLayout,
     QMainWindow,
     QLabel,
     QMenu,
+    QMessageBox,
     QPushButton,
     QToolButton,
     QVBoxLayout,
@@ -33,8 +35,12 @@ from lookout import (
     ComposeDialog,
     InboxWindow,
     SetupDialog,
+    PROVIDERS,
+    active_account,
+    list_accounts,
+    remove_account,
+    set_active_account,
     get_setting,
-    load_credentials,
     set_setting,
     is_dark_mode,
     apply_dark_mode,
@@ -76,15 +82,25 @@ class LookoutApp(QMainWindow):
         layout.addStretch(1)
 
         account_row = QHBoxLayout()
-        self.account_label = QLabel("")
-        account_row.addWidget(self.account_label)
+        # Account switcher: pick which mailbox "Check inbox" and "New
+        # message" act on.  Open inbox windows keep showing the account
+        # they were opened with; the switch applies to newly opened ones.
+        self.account_combo = QComboBox()
+        self.account_combo.currentIndexChanged.connect(self._account_selected)
+        account_row.addWidget(self.account_combo)
+        add_acct_btn = QPushButton("Add account\u2026")
+        add_acct_btn.clicked.connect(self._add_account)
+        account_row.addWidget(add_acct_btn)
+        remove_acct_btn = QPushButton("Remove")
+        remove_acct_btn.setToolTip("Remove the selected account from Lookout")
+        remove_acct_btn.clicked.connect(self._remove_account)
+        account_row.addWidget(remove_acct_btn)
         account_row.addStretch(1)
         settings_btn = QToolButton()
         settings_btn.setText("Settings")
         settings_btn.setPopupMode(QToolButton.InstantPopup)
         settings_menu = QMenu(settings_btn)
-        settings_menu.addAction("Account settings\u2026",
-                               lambda: SetupDialog(self, on_saved=self.show_account))
+        settings_menu.addAction("Account settings\u2026", self._edit_account)
         numbering_action = settings_menu.addAction("Number pages from newest")
         numbering_action.setCheckable(True)
         numbering_action.setChecked(bool(get_setting("number_from_newest", True)))
@@ -100,7 +116,7 @@ class LookoutApp(QMainWindow):
 
         self.statusBar().showMessage("Ready")
         self._build_menu()
-        self.show_account(*load_credentials())
+        self._refresh_accounts()
 
     def _toggle_numbering(self, checked):
         """Persist the page-numbering preference and update any open inbox."""
@@ -120,9 +136,68 @@ class LookoutApp(QMainWindow):
         file_menu.addSeparator()
         file_menu.addAction("Exit", self.close)
 
-    def show_account(self, address="", _password=""):
-        self.account_label.setText(
-            "Signed in as %s" % address if address else "No account configured yet")
+    # ------------------------------------------------------------ accounts ---
+
+    def _refresh_accounts(self, select_id=None):
+        """Rebuild the account switcher from the stored account list."""
+        self.account_combo.blockSignals(True)
+        self.account_combo.clear()
+        for acct in list_accounts():
+            provider = (PROVIDERS.get(acct.provider) or {}).get("label",
+                                                              acct.provider)
+            self.account_combo.addItem("%s  (%s)" % (acct.address, provider),
+                                      acct.id)
+        self.account_combo.blockSignals(False)
+        active = active_account()
+        if select_id is None and active is not None:
+            select_id = active.id
+        idx = -1
+        if select_id:
+            idx = self.account_combo.findData(select_id)
+        if idx >= 0:
+            self.account_combo.setCurrentIndex(idx)
+        self.setWindowTitle(APP_NAME if active is None
+                           else "%s \u2014 %s" % (APP_NAME, active.address))
+
+    def _account_selected(self, _index):
+        acct_id = self.account_combo.currentData()
+        if acct_id:
+            set_active_account(acct_id)
+            self.setWindowTitle("%s \u2014 %s" % (APP_NAME,
+                                                active_account().address))
+            self.set_status("Active account: %s" % acct_id)
+
+    def _add_account(self):
+        SetupDialog(self, on_saved=self._account_saved)
+        self._refresh_accounts()
+
+    def _edit_account(self):
+        active = active_account()
+        if active is None:
+            self._add_account()
+            return
+        SetupDialog(self, on_saved=self._account_saved, account=active)
+        self._refresh_accounts()
+
+    def _account_saved(self, _address=""):
+        self._refresh_accounts()
+        self.set_status("Ready")
+
+    def _remove_account(self):
+        active = active_account()
+        if active is None:
+            return
+        answer = QMessageBox.question(
+            self, "Remove account",
+            "Remove %s from Lookout?\n\nThe stored sign-in for this "
+            "account is deleted; its mail on the server is not affected."
+            % active.address, QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        remove_account(active.id)
+        self._refresh_accounts()
+        self.set_status("Account removed" if list_accounts()
+                        else "No account configured yet")
 
     def set_status(self, text):
         self.statusBar().showMessage(text)
@@ -133,9 +208,9 @@ def main():
     load_saved_preference()  # apply the stored dark-mode setting before show
     window = LookoutApp()
     window.show()
-    address, _password = load_credentials()
-    if not address:
-        SetupDialog(window, on_saved=window.show_account)
+    if not list_accounts():
+        SetupDialog(window, on_saved=window._account_saved)
+        window._refresh_accounts()
     sys.exit(app.exec_())
 
 

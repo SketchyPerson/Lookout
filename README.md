@@ -14,8 +14,15 @@ both authenticate with XOAUTH2.
 Lookout includes an optional dark mode (Settings menu → "Dark mode"),
 including the native dark title bar on Windows 10/11.
 
-This version adds seven improvements:
+This version adds:
 
+- **Multi-account** — keep any number of mail accounts in one window,
+  including several per provider. The main window's account switcher picks
+  which mailbox "Check inbox" and "New message" act on; "Add account…"
+  signs in a new one and "Remove" drops the selected one. Each inbox window
+  keeps showing the account it was opened with, and OAuth tokens for
+  different Google accounts are stored side by side. Upgrading from a
+  single-account version migrates your existing sign-in automatically.
 - **Search** — a search box in the inbox toolbar queries the current
   folder over IMAP: `from:x`, `to:x`, `subject:x`, `before:2026-01-01`
   / `after:...` (dates in several common formats), and bare words (OR-ed,
@@ -62,8 +69,9 @@ This version adds seven improvements:
 --- Providers
 
 Account settings (Settings menu → "Account settings…") starts with a
-**Mail provider** choice. Each provider's credentials are stored separately
-(keyed by provider), encrypted at rest:
+**Mail provider** choice. Accounts are stored separately (keyed by account),
+encrypted at rest; add as many as you like with the main window's
+"Add account…" button:
 
 | Provider | Sign-in | Notes |
 |---|---|---|
@@ -111,9 +119,10 @@ You can switch providers and sign-in modes at any time in Account settings.
 
 - `lookout_client.py` — entry point, main window
 - `lookout/config.py` — settings, the provider registry (Gmail, Outlook.com,
-  Yahoo Mail, iCloud Mail, custom IMAP/SMTP), credentials, address book;
-  user preferences persist in `~/.lookout/config.json`
-- Credentials (address + app password, keyed per provider) are encrypted at
+  Yahoo Mail, iCloud Mail, custom IMAP/SMTP), the account store, credentials,
+  address book; user preferences persist in `~/.lookout/config.json` and the
+  account list (with the active account marked) in `~/.lookout/accounts.json`
+- Credentials (address + app password, keyed per account) are encrypted at
   rest in their own file, `~/.lookout/credentials.enc` — Windows DPAPI on Windows
   (bound to your user account), Fernet with a local key file elsewhere.
   Older plain-text copies in `config.json` are migrated and removed
@@ -135,8 +144,9 @@ You can switch providers and sign-in modes at any time in Account settings.
   "Messages 1–50" (page-relative, newest first); when unchecked
   they show absolute mailbox positions.
 - `lookout/oauth.py` — Google OAuth 2.0: PKCE loopback browser flow,
-  encrypted token store (`~/.lookout/oauth.enc`), transparent refresh,
-  and XOAUTH2 authentication for both IMAP and SMTP
+  encrypted token store (`~/.lookout/oauth.enc`, keyed per signed-in
+  address so several Google accounts can stay signed in), transparent
+  refresh, and XOAUTH2 authentication for both IMAP and SMTP
 - `lookout/search.py` — translates the inbox search-box query into IMAP
   SEARCH criteria (`from:`/`to:`/`subject:`/`before:`/`after:` fields,
   quoted phrases, OR-ed bare words)

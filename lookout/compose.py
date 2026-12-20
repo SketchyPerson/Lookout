@@ -25,9 +25,9 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
 )
 
-from .config import AddressBookDialog, load_credentials, smtp_endpoint
+from .config import AddressBookDialog, active_account
 from .net import with_retries
-from .oauth import have_account, login_smtp
+from .oauth import login_smtp
 from .worker import run_async
 
 
@@ -85,9 +85,13 @@ class ComposeDialog(QDialog):
     """
 
     def __init__(self, app, parent=None, initial_to="",
-                 initial_subject="", initial_body="", title=None):
+                 initial_subject="", initial_body="", title=None, acct=None):
         super().__init__(parent)
         self.app = app
+        # The account mail is sent as, pinned at open time.  Callers that
+        # know better (e.g. the inbox viewer replying to a message) pass
+        # ``acct``; anything else sends as the active account.
+        self._acct = acct if acct is not None else active_account()
         self.setWindowTitle(title or "New message")
         self.resize(640, 520)
         self._thread = None
@@ -197,8 +201,7 @@ class ComposeDialog(QDialog):
                 self.to_entry.setText(addr)
 
     def _send(self):
-        address, password = load_credentials()
-        if not have_account():
+        if self._acct is None or not self._acct.can_connect():
             QMessageBox.warning(self, "Send",
                                 "Set up your account first (Settings).")
             return
@@ -227,12 +230,12 @@ class ComposeDialog(QDialog):
         # Gmail blips) with exponential backoff; auth errors fail fast.
         self._thread = run_async(with_retries(self._send_mail), self._on_sent,
                                  self._on_send_failed,
-                                 address, password, recipients, subject, body,
+                                 self._acct, recipients, subject, body,
                                  attachments)
 
     @staticmethod
-    def _send_mail(address, password, recipients, subject, body,
-                    attachment_paths=()):
+    def _send_mail(acct, recipients, subject, body, attachment_paths=()):
+        address, password = acct.credentials()
         message = EmailMessage()
         message["From"] = address
         message["To"] = ", ".join(recipients)
@@ -248,12 +251,12 @@ class ComposeDialog(QDialog):
             maintype, subtype = (ctype or "application/octet-stream").split("/", 1)
             message.add_attachment(data, maintype=maintype, subtype=subtype,
                                    filename=os.path.basename(path))
-        host, port = smtp_endpoint()
+        host, port = acct.smtp_endpoint()
         with smtplib.SMTP(host, port, timeout=30) as smtp:
             smtp.ehlo()
             smtp.starttls()  # port 587 requires STARTTLS, not implicit SSL
             smtp.ehlo()
-            login_smtp(smtp, address, password)
+            login_smtp(smtp, address, password, acct.auth)
             smtp.send_message(message)
 
     def _on_sent(self, _result=None):
