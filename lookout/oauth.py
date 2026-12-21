@@ -32,7 +32,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
-from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from .config import (
     CONFIG_DIR,
@@ -313,29 +312,40 @@ def login_smtp(smtp, address, password, auth=None):
 
 # ------------------------------------------------------- browser flow ---
 
-class _CodeCatcher(BaseHTTPRequestHandler):
-    """One-shot loopback server that captures Google's redirect."""
+def _make_code_catcher():
+    """Build the one-shot loopback handler class for Google's redirect.
 
-    captured = {}
-    arrived = None  # threading.Event, set by authorize()
+    ``http.server`` is imported here, lazily, instead of at module load:
+    importing it costs roughly half a second of app startup, and it is only
+    needed when the user actually runs the OAuth browser flow.
+    """
+    from http.server import BaseHTTPRequestHandler
 
-    def do_GET(self):  # noqa: N802 - required by http.server
-        _CodeCatcher.captured = urllib.parse.parse_qs(
-            urllib.parse.urlparse(self.path).query)
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(
-            b"<html><body style='font-family:sans-serif;text-align:center;"
-            b"padding-top:4em'><h2>Signed in to Lookout</h2>"
-            b"<p>You can close this window and return to the app.</p>"
-            b"</body></html>")
-        if _CodeCatcher.arrived is not None:
-            _CodeCatcher.arrived.set()
+    class _CodeCatcher(BaseHTTPRequestHandler):
+        """One-shot loopback server that captures Google's redirect."""
 
-    def log_message(self, *_args):
-        pass  # keep the console quiet
+        captured = {}
+        arrived = None  # threading.Event, set by authorize()
+
+        def do_GET(self):  # noqa: N802 - required by http.server
+            _CodeCatcher.captured = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(
+                b"<html><body style='font-family:sans-serif;text-align:center;"
+                b"padding-top:4em'><h2>Signed in to Lookout</h2>"
+                b"<p>You can close this window and return to the app.</p>"
+                b"</body></html>")
+            if _CodeCatcher.arrived is not None:
+                _CodeCatcher.arrived.set()
+
+        def log_message(self, *_args):
+            pass  # keep the console quiet
+
+    return _CodeCatcher
 
 
 def _address_from_id_token(id_token):
@@ -385,10 +395,12 @@ def authorize(client_id_value, client_secret_value="", timeout=300):
     ).rstrip(b"=").decode("ascii")
     state = secrets.token_hex(16)
 
-    _CodeCatcher.captured = {}
-    _CodeCatcher.arrived = threading.Event()
+    from http.server import HTTPServer  # lazy: only needed to sign in
+    catcher = _make_code_catcher()
+    catcher.captured = {}
+    catcher.arrived = threading.Event()
     try:
-        server = HTTPServer(("127.0.0.1", 0), _CodeCatcher)
+        server = HTTPServer(("127.0.0.1", 0), catcher)
     except OSError as exc:
         raise OAuthError("Cannot start a local redirect server: %s" % exc)
     port = server.server_address[1]
@@ -409,10 +421,10 @@ def authorize(client_id_value, client_secret_value="", timeout=300):
     }
     try:
         webbrowser.open(AUTH_ENDPOINT + "?" + urllib.parse.urlencode(params))
-        if not _CodeCatcher.arrived.wait(timeout):
+        if not catcher.arrived.wait(timeout):
             raise OAuthError(
                 "Google sign-in timed out; please try again.")
-        query = _CodeCatcher.captured
+        query = catcher.captured
     finally:
         server.shutdown()
         server.server_close()

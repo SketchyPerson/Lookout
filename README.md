@@ -56,6 +56,23 @@ This version adds:
   folder ("Create folder…") or delete the current one ("Delete folder",
   disabled on INBOX). Deletion is refused server-side unless the folder is
   empty, so no mail is ever lost by a stray click.
+- **Instant-open body cache** — message bodies for the page currently
+  listed in an inbox window are fetched in the background right after the
+  listing appears, so double-clicking a row usually opens it instantly
+  instead of waiting for a per-message IMAP round trip. The cache lives
+  only in memory (never on disk), is keyed per account+folder+IMAP UID —
+  the message's stable identity, unlike the volatile sequence number that
+  shifts whenever mail is expunged — and is pruned to the current page on
+  every refresh (hard cap: 150 MB, FIFO eviction), so storage use stays
+  minimal. Opening a message still marks it read on the server (in the
+  background on a cache hit).
+- **Startup prefetch** — the active account's inbox begins loading in the
+  background the moment the main window appears (and again whenever an
+  account is saved), so "Check inbox" opens with current headers almost
+  instantly. The local listing cache is now keyed per account *and* folder,
+  so several accounts keep their cached listings side by side; the old
+  single-slot cache file is migrated automatically on first save. Opening
+  the inbox within 15 seconds of a cache write skips the redundant fetch.
 
 --- Requirements
 
@@ -127,8 +144,13 @@ You can switch providers and sign-in modes at any time in Account settings.
   (bound to your user account), Fernet with a local key file elsewhere.
   Older plain-text copies in `config.json` are migrated and removed
   automatically on first read.
-- `lookout/cache.py` — local cache of the newest page per folder; the listing
-  appears instantly on launch from cache, then refreshes in the background
+- `lookout/cache.py` — local cache of the newest page per account+folder
+  (`~/.lookout/inbox_cache.json`, keyed `address|FOLDER`; the older
+  single-slot format is migrated on first save). The listing appears
+  instantly on launch from cache, then refreshes in the background.
+  `prefetch_inbox()` (in `lookout/inbox.py`, re-exported by the package)
+  warms the active account's INBOX cache on a background thread right
+  after the main window shows, so opening the inbox is instant.
 - Folder browsing: a dropdown next to Refresh lists the account's IMAP
   folders (INBOX, [Gmail]/Trash, labels, …); pick one to browse it
 - Deleting: select rows in any folder (Ctrl/Shift for several) and use the

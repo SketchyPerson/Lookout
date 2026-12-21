@@ -9,6 +9,7 @@ import html as html_module
 import imaplib
 import os
 import re
+import time
 import urllib.parse
 from email import message_from_bytes
 from email.utils import parsedate_to_datetime, parseaddr
@@ -42,6 +43,204 @@ from .search import build_criteria
 from .compose import ComposeDialog
 from .oauth import login_imap
 from .worker import run_async
+
+# A cached listing written within this many seconds counts as fresh: opening
+# the inbox window then skips its own fetch instead of double-loading.
+FRESH_SECONDS = 15
+
+# Addresses whose startup prefetch is in flight, so repeated calls never
+# start duplicate IMAP fetches.
+_PREFETCH_INFLIGHT = set()
+
+# --- In-memory body cache (current page only) -----------------------------
+#
+# Double-clicking a row used to cost a full IMAP round trip (BODY.PEEK[]),
+# which took a few seconds.  Bodies for the page currently listed in an
+# inbox window are fetched in the background right after the listing
+# populates, so opening a message is usually instant.  The cache is
+# process-memory only (never written to disk), keyed by
+# (address, folder, IMAP UID), and pruned to the current page on every
+# listing refresh, so it stays small.  UID — not the sequence number — is
+# the key because sequence numbers shift down whenever messages are
+# expunged (e.g. after moving mail to Trash); keying by sequence number
+# would pair cache entries with the wrong messages after such a shift.
+_BODY_CACHE = {}
+_BODY_CACHE_BYTES = 0
+_MAX_BODY_CACHE_BYTES = 150 * 1024 * 1024  # 150 MB total budget
+_BODY_INFLIGHT = set()   # (address, folder) keys with a prefetch running
+_BODY_WANTED = {}        # (address, folder) -> UIDs the UI last displayed
+_BODY_ROUNDS = {}        # (address, folder) -> consecutive empty rounds
+
+PREFETCH_BATCH = 25       # message ids per FETCH while prefetching
+
+
+def _noop(_result):
+    """Silent run_async callback for best-effort background work."""
+
+
+def _body_key(address, folder):
+    """Stable cache key for an account+folder (case-insensitive)."""
+    return ((address or "").strip().lower(), folder or "INBOX")
+
+
+_UID_RE = re.compile(rb"UID\s+(\d+)")
+
+
+def _parse_uid(prefix):
+    """Extract a message's IMAP UID from a FETCH response prefix.
+
+    When ``UID`` is part of a FETCH spec, each response part's prefix
+    carries a ``UID <n>`` token (e.g. ``b'16034 (UID 21967 FLAGS ()
+    BODY[...] {134}'``).  Returns "" when the server omits it, so
+    callers can fall back to sequence numbers.
+    """
+    if not prefix:
+        return ""
+    if not isinstance(prefix, bytes):
+        prefix = str(prefix).encode("ascii", "replace")
+    match = _UID_RE.search(prefix)
+    return match.group(1).decode("ascii") if match else ""
+
+
+def _cache_body(key, uid, raw):
+    """Store one raw message in the memory cache, evicting the oldest
+    entries once the total size budget is exceeded (FIFO)."""
+    global _BODY_CACHE_BYTES
+    if not raw:
+        return
+    cache_key = key + (str(uid),)
+    if cache_key not in _BODY_CACHE:
+        _BODY_CACHE_BYTES += len(raw)
+    _BODY_CACHE[cache_key] = raw
+    while _BODY_CACHE_BYTES > _MAX_BODY_CACHE_BYTES and len(_BODY_CACHE) > 1:
+        oldest = next(iter(_BODY_CACHE))
+        _BODY_CACHE_BYTES -= len(_BODY_CACHE.pop(oldest))
+
+
+def _get_body(key, uid):
+    """Cached raw bytes for this account+folder+UID, or None."""
+    return _BODY_CACHE.get(key + (str(uid),))
+
+
+def _prune_body_cache(key, keep_uids):
+    """Drop cached bodies for ``key`` that are not in ``keep_uids``."""
+    global _BODY_CACHE_BYTES
+    keep = set(key + (u,) for u in keep_uids)
+    for cache_key in list(_BODY_CACHE):
+        if cache_key[:2] == key and cache_key not in keep:
+            _BODY_CACHE_BYTES -= len(_BODY_CACHE.pop(cache_key))
+
+
+def _prefetch_bodies_worker(acct, uids, folder):
+    """Fetch full bodies for ``uids`` over one connection (worker thread).
+
+    Runs in the background via :func:`run_async`; the UI never waits for
+    it.  Returns the number of bodies cached.  Messages are fetched by UID
+    (their stable identity) in batches, and each response part's own UID
+    token is parsed back out before caching, so correctness does not
+    depend on the order the server answers in.
+    """
+    key = _body_key(acct.address, folder)
+    pending = sorted((u for u in uids if u and key + (u,) not in _BODY_CACHE),
+                     key=int)
+    count = 0
+    if not pending:
+        return 0
+    with _login(acct) as imap:
+        imap.select(_imap_quote(folder))
+        for start in range(0, len(pending), PREFETCH_BATCH):
+            batch = pending[start:start + PREFETCH_BATCH]
+            uid_set = ",".join(batch)
+            try:
+                _typ, msg_data = imap.uid('fetch', uid_set,
+                                          "(UID BODY.PEEK[])")
+            except Exception:
+                break  # connection trouble: keep what is cached so far
+            seen = 0
+            for part in msg_data or []:
+                if not isinstance(part, tuple) or len(part) < 2 or not part[1]:
+                    continue
+                # Trust each part's own UID token; fall back to the batch
+                # position only for servers that omit it.
+                uid = _parse_uid(part[0])
+                if not uid:
+                    uid = batch[seen] if seen < len(batch) else ""
+                seen += 1
+                if uid:
+                    _cache_body(key, uid, part[1])
+                    count += 1
+    return count
+
+
+def _maybe_prefetch_bodies(acct, uids, folder):
+    """Record the displayed page's UIDs as wanted and start a background
+    body prefetch for them, unless one is already in flight."""
+    if acct is None or not uids:
+        return
+    key = _body_key(acct.address, folder)
+    _BODY_WANTED[key] = set(uids)
+    _BODY_ROUNDS.pop(key, None)
+    if key in _BODY_INFLIGHT:
+        return
+    _start_body_prefetch(key, acct, folder)
+
+
+def _start_body_prefetch(key, acct, folder):
+    _BODY_INFLIGHT.add(key)
+
+    def _done(_count):
+        _BODY_INFLIGHT.discard(key)
+        _BODY_ROUNDS[key] = _BODY_ROUNDS.get(key, 0) + 1
+        # The UI may have moved to another page while this round was in
+        # flight; cover any ids now wanted but still uncached.  Cap
+        # consecutive rounds that cached nothing so a failing server can't
+        # cause a retry storm.
+        if _BODY_ROUNDS[key] <= 3:
+            wanted = _BODY_WANTED.get(key)
+            if wanted and any(key + (i,) not in _BODY_CACHE
+                             for i in wanted):
+                _start_body_prefetch(key, acct, folder)
+        else:
+            _BODY_ROUNDS.pop(key, None)
+
+    def _fail(_error):
+        # Silent by design: opening a message just falls back to the normal
+        # on-demand fetch.
+        _BODY_INFLIGHT.discard(key)
+        _BODY_ROUNDS.pop(key, None)
+
+    wanted = sorted(_BODY_WANTED.get(key, ()), key=int)
+    run_async(_prefetch_bodies_worker, _done, _fail, acct, wanted, folder)
+
+
+def prefetch_inbox(app):
+    """Warm the active account's INBOX cache in the background.
+
+    Called right after the main window is shown (and after an account is
+    saved), so headers are cached by the time the user clicks "Check
+    inbox".  Failures are silent by design: the status bar notes them and
+    opening the inbox retries as usual."""
+    acct = active_account()
+    if acct is None:
+        return
+    key = (acct.address or "").strip().lower()
+    if key in _PREFETCH_INFLIGHT:
+        return
+    _PREFETCH_INFLIGHT.add(key)
+
+    def _done(result):
+        _PREFETCH_INFLIGHT.discard(key)
+        rows, total, _ids, _uids = result
+        save_listing(acct.address, "INBOX", total, rows)
+        app.set_status("Inbox ready: %d message(s)" % total)
+
+    def _fail(error):
+        _PREFETCH_INFLIGHT.discard(key)
+        app.set_status("Inbox prefetch failed (%s); will retry when opened"
+                       % error)
+
+    run_async(with_retries(InboxWindow._fetch), _done, _fail,
+              acct, 0, "INBOX")
 
 def _imap_quote(name):
     """Quote an IMAP folder name for commands like SELECT."""
@@ -446,6 +645,7 @@ class InboxWindow(QDialog):
         # the viewer's Delete button uses it (None when not viewing).
         self._viewing_id = None
         self._net_failures = 0    # consecutive network failures (offline UX)
+        self._cache_saved = 0.0   # when the cached listing was written
         layout.addWidget(self.tree, 1)
 
         buttons = QHBoxLayout()
@@ -485,8 +685,22 @@ class InboxWindow(QDialog):
 
         self.show()
         self._show_cached()
-        self.refresh()
+        if self._cache_fresh():
+            # The startup prefetch (or a recent refresh) just wrote the
+            # cache, so what is on screen is already current — skip the
+            # fetch instead of loading the same page twice.
+            self.app.set_status("Inbox is up to date")
+            self._set_page_buttons_enabled(True)
+            self._update_page_label()
+        else:
+            self.refresh()
         self._load_folders()
+
+    def _cache_fresh(self):
+        """True when the cached listing was written within FRESH_SECONDS,
+        i.e. a background fetch already has current data on disk."""
+        return bool(self._cache_saved) and \
+            time.time() - self._cache_saved <= FRESH_SECONDS
 
     def refresh(self):
         if not self._account_ready():
@@ -694,11 +908,14 @@ class InboxWindow(QDialog):
         With ``criteria`` (an IMAP SEARCH criteria string from
         :func:`lookout.search.build_criteria`), the page is taken from the
         matching messages instead of the whole folder.  Returns
-        ``(rows, total, ids)`` where ``ids`` are the server sequence
-        numbers of the displayed page, newest first.
+        ``(rows, total, ids, uids)`` -- all three lists parallel,
+        newest first -- where ``ids`` are the server sequence numbers
+        and ``uids`` the messages' IMAP unique ids (stable identities
+        that never shift).
         """
         rows = []
         ids = []
+        uids = []
         total = 0
         with _login(acct) as imap:
             imap.select(_imap_quote(folder))
@@ -714,12 +931,13 @@ class InboxWindow(QDialog):
                 ids = [i.decode() if isinstance(i, bytes) else str(i)
                        for i in page_ids]
                 id_set = ",".join(ids)
-                # FLAGS must be requested explicitly: without it the server
-                # omits flag info from each FETCH part, and every row would
-                # look unread.
+                # UID and FLAGS must be requested explicitly: without UID
+                # the body cache would have to key on volatile sequence
+                # numbers, and without FLAGS the server omits flag info
+                # from each FETCH part (every row would look unread).
                 _, msg_data = imap.fetch(
                     id_set,
-                    "(FLAGS BODY.PEEK[HEADER.FIELDS (FROM DATE SUBJECT)])")
+                    "(UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM DATE SUBJECT)])")
                 for part in msg_data:
                     # A multi-id fetch yields ragged response tuples; keep
                     # only the (flags, header-bytes) pairs.
@@ -733,9 +951,11 @@ class InboxWindow(QDialog):
                     subject = decode_mime_words(msg.get("Subject", "")) or "(no subject)"
                     sender = decode_mime_words(msg.get("From", ""))
                     date = cls._format_date(msg.get("Date", ""))
-                    rows.append((date, sender, subject, unread))
+                    rows.append((date, sender, subject, unread,
+                                 _parse_uid(flags)))
         rows.reverse()  # newest first within the page
-        return rows, total, ids
+        uids = [row[4] for row in rows]
+        return rows, total, ids, uids
 
     @staticmethod
     def _format_date(raw):
@@ -746,13 +966,15 @@ class InboxWindow(QDialog):
             return str(raw)[:22]
 
     def _populate(self, result):
-        rows, total, ids = result
+        rows, total, ids, uids = result
         self._net_failures = 0  # a successful listing ends any offline stretch
         self._total = total
         self.tree.clear()
-        for server_id, row in zip(ids, rows):
+        for server_id, uid, row in zip(ids, uids, rows):
             item = QTreeWidgetItem(list(row[:3]))
             item.setData(0, Qt.UserRole, str(server_id))
+            # The message's stable IMAP UID: what the body cache is keyed by.
+            item.setData(0, Qt.UserRole + 2, uid or "")
             # row[3] is the unread flag; older cache files may lack it.
             unread = bool(row[3]) if len(row) > 3 else False
             item.setData(0, Qt.UserRole + 1, unread)
@@ -764,6 +986,14 @@ class InboxWindow(QDialog):
             self.tree.addTopLevelItem(item)
         self._update_page_label()
         self._set_page_buttons_enabled(True)
+        # Keep the in-memory body cache pinned to this page: drop bodies
+        # that are no longer listed, then fetch the new page's bodies in
+        # the background so double-clicks open instantly.
+        if self._acct is not None:
+            key = _body_key(self._acct.address, self._folder)
+            page_uids = [u for u in uids if u]
+            _prune_body_cache(key, page_uids)
+            _maybe_prefetch_bodies(self._acct, page_uids, self._folder)
         if self._criteria is not None:
             self.app.set_status("Search in %s: %d match(es)" % (self._folder, total))
         else:
@@ -781,15 +1011,20 @@ class InboxWindow(QDialog):
         cached = load_listing(address, self._folder) if address else None
         if not cached:
             return
-        total, rows = cached
+        total, rows, saved = cached
         if not rows:
             return
+        self._cache_saved = saved
         self.app.set_status("Showing cached inbox\u2026 updating in background")
         # The cache holds the newest page of the whole folder; synthesize
-        # the same descending sequence-number ids _populate expects.
+        # the same descending sequence-number ids _populate expects.  UIDs
+        # come from the cached rows themselves (5-tuple caches), so opening
+        # a message from the cached listing still hits the body cache.
         end = max(0, total - self._page * self.PAGE_SIZE)
         ids = [str(i) for i in range(end, max(0, end - self.PAGE_SIZE), -1)]
-        self._populate((rows, total, ids))
+        uids = [str(row[4]) if len(row) > 4 and row[4] else ""
+                for row in rows]
+        self._populate((rows, total, ids, uids))
 
     def _update_page_label(self):
         """Show the current page position; numbering style is a setting."""
@@ -822,26 +1057,51 @@ class InboxWindow(QDialog):
         if item is None:
             return
         server_id = item.data(0, Qt.UserRole)
+        uid = item.data(0, Qt.UserRole + 2) or ""
         self._opened_id = server_id
+        raw = (_get_body(_body_key(self._acct.address, self._folder), uid)
+               if self._acct is not None and uid else None)
+        if raw:
+            # Cache hit (the background prefetch usually covers the visible
+            # page): open immediately, and set \Seen on the server in the
+            # background — same end state as the network path, minus the
+            # wait. A failed STORE leaves the row locally un-bolded, exactly
+            # like _open_fetch's swallowed store errors.
+            self._open_done(message_from_bytes(raw))
+            if self._acct is not None:
+                run_async(self._store_seen, _noop, _noop,
+                          self._acct, [server_id], self._folder, True)
+            return
         self.app.set_status("Opening message\u2026")
         self._thread = run_async(self._open_fetch, self._open_done,
                                  self._open_failed, self._acct,
-                                 server_id, self._folder)
+                                 server_id, self._folder, uid)
 
     @staticmethod
-    def _open_fetch(acct, server_id, folder="INBOX"):
+    def _open_fetch(acct, server_id, folder="INBOX", uid=""):
+        key = _body_key(acct.address, folder)
         with _login(acct) as imap:
             imap.select(_imap_quote(folder))
-            _, msg_data = imap.fetch(server_id, "(BODY.PEEK[])")
+            if uid:
+                _, msg_data = imap.uid('fetch', str(uid), "(BODY.PEEK[])")
+            else:
+                _, msg_data = imap.fetch(server_id, "(BODY.PEEK[])")
             raw = next((part[1] for part in msg_data if part[0] is not None), b"")
             # Opening a message marks it read on the server (BODY.PEEK would
             # not); the row is un-bolded when this succeeds. A failure here
             # (read-only folder, offline flag sync) must not block reading.
             try:
-                imap.store(server_id, "+FLAGS", "\\Seen")
+                if uid:
+                    imap.uid('store', str(uid), "+FLAGS", "\\Seen")
+                else:
+                    imap.store(server_id, "+FLAGS", "\\Seen")
             except Exception:
                 pass
-            return message_from_bytes(raw)
+        # Seed the memory cache so reopening this message is instant too
+        # (covers messages the background prefetch hasn't reached yet).
+        if uid:
+            _cache_body(key, uid, raw)
+        return message_from_bytes(raw)
 
     def _open_done(self, message):
         server_id = self._opened_id

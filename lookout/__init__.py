@@ -48,7 +48,7 @@ from .config import (
     SetupDialog,
     AddressBookDialog,
 )
-from .inbox import InboxWindow, MessageViewer
+from .inbox import InboxWindow, MessageViewer, prefetch_inbox
 from .compose import ComposeDialog, parse_recipient_list
 from .oauth import (
     OAUTH_TOKENS_PATH,
@@ -111,6 +111,7 @@ __all__ = [
     "InboxWindow",
     "MessageViewer",
     "ComposeDialog",
+    "prefetch_inbox",
     # theming (dark mode)
     "apply_dark_mode",
     "is_dark_mode",

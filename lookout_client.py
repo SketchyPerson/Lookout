@@ -35,6 +35,7 @@ from lookout import (
     ComposeDialog,
     InboxWindow,
     SetupDialog,
+    prefetch_inbox,
     PROVIDERS,
     active_account,
     list_accounts,
@@ -182,6 +183,9 @@ class LookoutApp(QMainWindow):
     def _account_saved(self, _address=""):
         self._refresh_accounts()
         self.set_status("Ready")
+        # Warm the new/updated account's inbox cache in the background so
+        # "Check inbox" opens instantly even on first run.
+        prefetch_inbox(self)
 
     def _remove_account(self):
         active = active_account()
@@ -211,6 +215,11 @@ def main():
     if not list_accounts():
         SetupDialog(window, on_saved=window._account_saved)
         window._refresh_accounts()
+    else:
+        # Load the active account's inbox in the background right away,
+        # so it is cached (and instant to open) by the time the user
+        # clicks "Check inbox".
+        prefetch_inbox(window)
     sys.exit(app.exec_())
 
 
